@@ -50,7 +50,7 @@
 
 ## Why arro-jls
 
-- **No JVM.** One executable of under 4 MB. It reads `.class` files, jars and the JDK image itself, so nothing has to warm up.
+- **No JVM.** One executable of about 4 MB. It reads `.class` files, jars and the JDK image itself, so nothing has to warm up.
 - **Light.** Under 50 MB of memory on a generated project of 100,000 lines, where Eclipse JDT LS takes about 880 MB.
 - **Quick.** Hover, go to definition and completion usually answer within a few milliseconds, and diagnostics follow as you type.
 - **Safe with code you just cloned.** It never runs a build script, a Maven or Gradle wrapper or an annotation processor, starts no other process and never uses the network.
