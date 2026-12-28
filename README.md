@@ -168,7 +168,7 @@ Build the project once with Maven or Gradle first: arro-jls downloads nothing an
 
 arro-jls speaks LSP over standard input and output and takes no arguments, so any LSP client can start it.
 
-**Arro.** Support for arro-jls in [Arro](https://github.com/PabloSensei/arro) is on its way. The pictures on this page come from a development build.
+**Arro.** [Arro](https://github.com/PabloSensei/arro) 0.2.0 and newer come with arro-jls and use it for Java analysis and debugging. There is nothing to set up.
 
 **Neovim 0.11 or newer:**
 
