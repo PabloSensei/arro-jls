@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use crate::builtins::builtins;
 use crate::model::{ImportInfo, MemberType, SemanticModel, split_type_display, substitute_type};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Registry {
     files: HashMap<String, Arc<SemanticModel>>,
     by_fqn: HashMap<String, (Arc<SemanticModel>, usize)>,
@@ -38,9 +38,60 @@ fn simple_type_name(name: &str) -> &str {
     name.split_once('#').map(|(base, _)| base).unwrap_or(name)
 }
 
-fn registry() -> &'static RwLock<Registry> {
-    static REGISTRY: OnceLock<RwLock<Registry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| RwLock::new(Registry::default()))
+fn registry() -> &'static RwLock<Arc<Registry>> {
+    static REGISTRY: OnceLock<RwLock<Arc<Registry>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| RwLock::new(Arc::new(Registry::default())))
+}
+
+type FqnResolution = Option<(String, Arc<SemanticModel>, usize)>;
+type FqnMap = HashMap<String, FqnResolution>;
+
+thread_local! {
+    /// A copy-on-write registry view used by the background worker for one
+    /// file. Writers clone the registry under the write lock instead of waiting
+    /// for a whole background analysis to finish.
+    static REGISTRY_SNAPSHOT: std::cell::RefCell<Option<Arc<Registry>>> =
+        const { std::cell::RefCell::new(None) };
+    static SNAPSHOT_FQN_CACHE: std::cell::RefCell<FqnMap> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Captures a consistent registry view for the duration of one background
+/// file analysis without holding any lock while the file is analysed.
+pub(crate) struct AnalysisSnapshot;
+
+pub(crate) fn analysis_snapshot() -> AnalysisSnapshot {
+    let snapshot = match registry().read() {
+        Ok(guard) => Arc::clone(&guard),
+        Err(poison) => Arc::clone(&poison.into_inner()),
+    };
+    REGISTRY_SNAPSHOT.with(|cell| *cell.borrow_mut() = Some(snapshot));
+    SNAPSHOT_FQN_CACHE.with(|cache| cache.borrow_mut().clear());
+    AnalysisSnapshot
+}
+
+impl Drop for AnalysisSnapshot {
+    fn drop(&mut self) {
+        REGISTRY_SNAPSHOT.with(|cell| *cell.borrow_mut() = None);
+        SNAPSHOT_FQN_CACHE.with(|cache| cache.borrow_mut().clear());
+    }
+}
+
+fn with_registry<R>(f: impl FnOnce(&Registry) -> Option<R>) -> Option<R> {
+    REGISTRY_SNAPSHOT.with(|cell| {
+        if let Some(snapshot) = cell.borrow().as_ref() {
+            return f(snapshot);
+        }
+        let guard = registry().read().ok()?;
+        f(&guard)
+    })
+}
+
+fn update_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
+    let mut guard = registry()
+        .write()
+        .unwrap_or_else(|poison| poison.into_inner());
+    f(Arc::make_mut(&mut guard))
 }
 
 fn registry_generation() -> &'static AtomicU64 {
@@ -48,10 +99,7 @@ fn registry_generation() -> &'static AtomicU64 {
     &GENERATION
 }
 
-type FqnCache = RwLock<(
-    u64,
-    HashMap<String, Option<(String, Arc<SemanticModel>, usize)>>,
-)>;
+type FqnCache = RwLock<(u64, FqnMap)>;
 
 fn fqn_cache() -> &'static FqnCache {
     static CACHE: OnceLock<FqnCache> = OnceLock::new();
@@ -194,73 +242,69 @@ fn insert_file(registry: &mut Registry, key: String, model: Arc<SemanticModel>) 
 
 /// Registers or replaces the semantic model for one workspace file.
 pub fn register_file(key: &str, model: Arc<SemanticModel>) {
-    if let Ok(mut registry) = registry().write() {
-        insert_file(&mut registry, key.to_owned(), model);
-    }
+    update_registry(|registry| insert_file(registry, key.to_owned(), model));
 }
 
 /// Removes a file from the project index.
 pub fn unregister_file(key: &str) {
     crate::typeenv::invalidate_workspace_classes(key);
-    if let Ok(mut registry) = registry().write()
-        && let Some(old) = registry.files.remove(key)
-    {
-        remove_index_entries(&mut registry, &old);
-        invalidate_resolution_cache();
-    }
+    update_registry(|registry| {
+        if let Some(old) = registry.files.remove(key) {
+            remove_index_entries(registry, &old);
+            invalidate_resolution_cache();
+        }
+    });
 }
 
 /// Clears all indexed files (used when a workspace is re-initialized).
 pub fn clear() {
     crate::typeenv::clear_workspace_classes();
-    if let Ok(mut registry) = registry().write() {
+    update_registry(|registry| {
         registry.files.clear();
         registry.by_fqn.clear();
         registry.canonical.clear();
         registry.model_keys.clear();
         registry.nested_names.clear();
-    }
+    });
     invalidate_resolution_cache();
 }
 
 /// Replaces the complete set of indexed files in one batch.
 pub fn replace_all(entries: Vec<(String, Arc<SemanticModel>)>) {
     crate::typeenv::clear_workspace_classes();
-    if let Ok(mut registry) = registry().write() {
+    update_registry(|registry| {
         registry.files.clear();
         registry.by_fqn.clear();
         registry.canonical.clear();
         registry.model_keys.clear();
         registry.nested_names.clear();
         for (key, model) in entries {
-            insert_file(&mut registry, key, model);
+            insert_file(registry, key, model);
         }
-    }
+    });
     invalidate_resolution_cache();
 }
 
 /// Returns the preferred workspace file key for a (possibly nested) type FQN.
 pub fn preferred_file_key_for_fqn(fqn: &str) -> Option<String> {
-    let registry = registry().read().ok()?;
-    let parts: Vec<&str> = fqn.split('.').collect();
-    for split in (1..=parts.len()).rev() {
-        let prefix = parts[..split].join(".");
-        if let Some((model, _)) = registry.by_fqn.get(&prefix) {
-            let pointer = Arc::as_ptr(model) as usize;
-            if let Some(key) = registry.model_keys.get(&pointer) {
-                return Some(key.clone());
+    with_registry(|registry| {
+        let parts: Vec<&str> = fqn.split('.').collect();
+        for split in (1..=parts.len()).rev() {
+            let prefix = parts[..split].join(".");
+            if let Some((model, _)) = registry.by_fqn.get(&prefix) {
+                let pointer = Arc::as_ptr(model) as usize;
+                if let Some(key) = registry.model_keys.get(&pointer) {
+                    return Some(key.clone());
+                }
             }
         }
-    }
-    None
+        None
+    })
 }
 
 /// Returns true when `fqn` names a type registered from the workspace.
 pub fn has_type_fqn(fqn: &str) -> bool {
-    registry()
-        .read()
-        .ok()
-        .is_some_and(|registry| registry.by_fqn.contains_key(fqn))
+    with_registry(|registry| Some(registry.by_fqn.contains_key(fqn))).unwrap_or(false)
 }
 
 /// Computes the canonical package-qualified key for a type declared in a
@@ -349,6 +393,20 @@ fn nested_index(model: &SemanticModel, outer: usize, simple: &str) -> Option<usi
 /// Resolves a canonical FQN (including nested `Outer.Inner` paths) to the
 /// workspace file key, model and type index.
 pub fn resolve_fqn_type(fqn: &str) -> Option<(String, Arc<SemanticModel>, usize)> {
+    if REGISTRY_SNAPSHOT.with(|cell| cell.borrow().is_some()) {
+        return SNAPSHOT_FQN_CACHE.with(|cache| {
+            if let Some(found) = cache.borrow().get(fqn).cloned() {
+                return found;
+            }
+            let result = resolve_fqn_type_uncached(fqn);
+            let mut cache = cache.borrow_mut();
+            if cache.len() > 2048 {
+                cache.clear();
+            }
+            cache.insert(fqn.to_owned(), result.clone());
+            result
+        });
+    }
     let generation = registry_generation().load(Ordering::Acquire);
     if let Ok(cache) = fqn_cache().read() {
         if cache.0 == generation {
@@ -372,35 +430,36 @@ pub fn resolve_fqn_type(fqn: &str) -> Option<(String, Arc<SemanticModel>, usize)
 }
 
 fn resolve_fqn_type_uncached(fqn: &str) -> Option<(String, Arc<SemanticModel>, usize)> {
-    let registry = registry().read().ok()?;
-    let parts: Vec<&str> = fqn.split('.').collect();
-    // Find the longest prefix that is a registered top-level type. Package
-    // segments are lowercase; type segments start with an uppercase letter or
-    // an unusual name, so walking from the right is safe and cheap.
-    for split in (1..=parts.len()).rev() {
-        let prefix = parts[..split].join(".");
-        if let Some((model, index)) = registry.by_fqn.get(&prefix) {
-            let mut current = *index;
-            let mut ok = true;
-            for segment in &parts[split..] {
-                if let Some(nested) = nested_index(&model, current, segment) {
-                    current = nested;
-                } else {
-                    ok = false;
-                    break;
+    with_registry(|registry| {
+        let parts: Vec<&str> = fqn.split('.').collect();
+        // Find the longest prefix that is a registered top-level type. Package
+        // segments are lowercase; type segments start with an uppercase letter or
+        // an unusual name, so walking from the right is safe and cheap.
+        for split in (1..=parts.len()).rev() {
+            let prefix = parts[..split].join(".");
+            if let Some((model, index)) = registry.by_fqn.get(&prefix) {
+                let mut current = *index;
+                let mut ok = true;
+                for segment in &parts[split..] {
+                    if let Some(nested) = nested_index(model, current, segment) {
+                        current = nested;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    let key = registry
+                        .model_keys
+                        .get(&(Arc::as_ptr(model) as usize))
+                        .cloned()
+                        .unwrap_or_default();
+                    return Some((key, model.clone(), current));
                 }
             }
-            if ok {
-                let key = registry
-                    .model_keys
-                    .get(&(Arc::as_ptr(&model) as usize))
-                    .cloned()
-                    .unwrap_or_default();
-                return Some((key, model.clone(), current));
-            }
         }
-    }
-    None
+        None
+    })
 }
 
 /// Resolves a type name as seen from a package/import scope in the workspace
@@ -410,19 +469,20 @@ pub fn resolve_type_in_scope(
     imports: &[ImportInfo],
     name: &str,
 ) -> Option<(String, Arc<SemanticModel>, usize, String)> {
-    let registry = registry().read().ok()?;
-    let (model, index) = resolve_type_for_display(&registry, package, imports, name)?;
-    let key = registry
-        .model_keys
-        .get(&(Arc::as_ptr(&model) as usize))
-        .cloned()
-        .unwrap_or_default();
-    let canonical = registry
-        .canonical
-        .get(&(Arc::as_ptr(&model) as usize, index))
-        .cloned()
-        .unwrap_or_else(|| canonical_type_key(&model, index));
-    Some((key, model.clone(), index, canonical))
+    with_registry(|registry| {
+        let (model, index) = resolve_type_for_display(registry, package, imports, name)?;
+        let key = registry
+            .model_keys
+            .get(&(Arc::as_ptr(&model) as usize))
+            .cloned()
+            .unwrap_or_default();
+        let canonical = registry
+            .canonical
+            .get(&(Arc::as_ptr(&model) as usize, index))
+            .cloned()
+            .unwrap_or_else(|| canonical_type_key(&model, index));
+        Some((key, model.clone(), index, canonical))
+    })
 }
 
 /// All members (including inherited, with overloads) of a workspace type by FQN.
@@ -633,20 +693,12 @@ fn collect_from_type(
         if super_base.is_empty() {
             continue;
         }
-        let parent = {
-            let registry = registry().read().ok();
-            registry.and_then(|registry| {
-                resolve_type_for_display(&registry, &model.package, &model.import_decls, &resolved)
-                    .or_else(|| {
-                        resolve_in_registry(
-                            &registry,
-                            &model.package,
-                            &model.import_decls,
-                            super_base,
-                        )
-                    })
-            })
-        };
+        let parent = with_registry(|registry| {
+            resolve_type_for_display(registry, &model.package, &model.import_decls, &resolved)
+                .or_else(|| {
+                    resolve_in_registry(registry, &model.package, &model.import_decls, super_base)
+                })
+        });
         if let Some((super_model, super_index)) = parent {
             collect_from_type(
                 super_model,
@@ -682,10 +734,9 @@ pub fn members_for_scope(
     if crate::model::qualified_type_head(type_display).is_empty() {
         return None;
     }
-    let (model, index) = {
-        let registry = registry().read().ok()?;
-        resolve_type_for_display(&registry, package, imports, type_display)?
-    };
+    let (model, index) = with_registry(|registry| {
+        resolve_type_for_display(registry, package, imports, type_display)
+    })?;
     let mut out = Vec::new();
     let mut visited = Vec::new();
     let mut seen = HashSet::new();
@@ -725,15 +776,9 @@ pub fn supertypes_for_model(
     if crate::model::qualified_type_head(type_name).is_empty() {
         return None;
     }
-    let (model, index) = {
-        let registry = registry().read().ok()?;
-        resolve_type_for_display(
-            &registry,
-            &context.package,
-            &context.import_decls,
-            type_name,
-        )?
-    };
+    let (model, index) = with_registry(|registry| {
+        resolve_type_for_display(registry, &context.package, &context.import_decls, type_name)
+    })?;
     let ty = model.types.get(index)?;
     Some((ty.supertypes.clone(), ty.supertypes_full.clone()))
 }
@@ -742,10 +787,8 @@ pub fn supertypes_for_model(
 /// Such a nested type is also inherited by subclasses of its outer type, so an
 /// unqualified reference cannot be reported as unresolved.
 pub fn nested_type_exists(name: &str) -> bool {
-    let Ok(registry) = registry().read() else {
-        return false;
-    };
-    registry.nested_names.contains_key(simple_type_name(name))
+    with_registry(|registry| Some(registry.nested_names.contains_key(simple_type_name(name))))
+        .unwrap_or(false)
 }
 
 /// Returns true when `name` resolves to a workspace type from the context.
@@ -757,32 +800,44 @@ pub fn has_type_for_model(context: &SemanticModel, name: &str) -> bool {
     {
         return true;
     }
-    let Ok(registry) = registry().read() else {
-        return false;
-    };
-    resolve_in_registry(&registry, &context.package, &context.import_decls, name).is_some()
+    with_registry(|registry| {
+        Some(resolve_in_registry(registry, &context.package, &context.import_decls, name).is_some())
+    })
+    .unwrap_or(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn registry_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
     #[test]
     fn resolves_generic_members_across_registered_files() {
+        let _guard = registry_test_lock();
         let box_model = Arc::new(
             SemanticModel::parse(
-                "package demo;\nclass RegBox<T> { T value; T get() { return value; } void set(T v) {} }",
+                "package demo;
+class RegBox<T> { T value; T get() { return value; } void set(T v) {} }",
             )
             .unwrap(),
         );
         register_file("reg-box", box_model);
         let concrete = Arc::new(
-            SemanticModel::parse("package demo;\nclass RegStringBox extends RegBox<String> {}")
-                .unwrap(),
+            SemanticModel::parse(
+                "package demo;
+class RegStringBox extends RegBox<String> {}",
+            )
+            .unwrap(),
         );
         register_file("reg-concrete", concrete.clone());
         let use_model = SemanticModel::parse(
-            "package demo;\nimport demo.RegStringBox;\nclass RegUse { RegStringBox box; }",
+            "package demo;
+import demo.RegStringBox;
+class RegUse { RegStringBox box; }",
         )
         .unwrap();
         let members = members_for_model(&use_model, "RegStringBox", false).unwrap();
@@ -797,6 +852,58 @@ mod tests {
                 .iter()
                 .any(|member| member.name == "set" && member.detail == "void set(String v)")
         );
+        clear();
+    }
+
+    #[test]
+    fn snapshot_keeps_the_old_registry_while_main_updates() {
+        let _guard = registry_test_lock();
+        clear();
+        let old_model = Arc::new(
+            SemanticModel::parse(
+                "package snap;
+class SnapshotType { int oldValue; }",
+            )
+            .unwrap(),
+        );
+        let new_model = Arc::new(
+            SemanticModel::parse(
+                "package snap;
+class SnapshotType { String newValue; }",
+            )
+            .unwrap(),
+        );
+        register_file("snap-old", old_model);
+        let (snapshot_taken, snapshot_rx) = std::sync::mpsc::channel();
+        let (updated, updated_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _snapshot = analysis_snapshot();
+            snapshot_taken.send(()).unwrap();
+            updated_rx.recv().unwrap();
+            let context = SemanticModel::parse(
+                "package snap;
+class Use { SnapshotType t; }",
+            )
+            .unwrap();
+            let members = members_for_model(&context, "SnapshotType", false).unwrap();
+            let names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+            assert!(names.contains(&"oldValue"), "{names:?}");
+            assert!(!names.contains(&"newValue"), "{names:?}");
+        });
+        snapshot_rx.recv().unwrap();
+        register_file("snap-new", new_model);
+        updated.send(()).unwrap();
+        worker.join().unwrap();
+        // The snapshot only covered the old registry; later reads see the update.
+        let context = SemanticModel::parse(
+            "package snap;
+class Use { SnapshotType t; }",
+        )
+        .unwrap();
+        let members = members_for_model(&context, "SnapshotType", false).unwrap();
+        let names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+        assert!(names.contains(&"newValue"), "{names:?}");
+        assert!(!names.contains(&"oldValue"), "{names:?}");
         clear();
     }
 }

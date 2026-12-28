@@ -17,10 +17,10 @@ pub fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
         if trimmed.is_empty() {
             break;
         }
-        if let Some((name, value)) = trimmed.split_once(':') {
-            if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().ok();
-            }
+        if let Some((name, value)) = trimmed.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            content_length = value.trim().parse().ok();
         }
     }
     let Some(length) = content_length else {
@@ -41,8 +41,7 @@ pub fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
 }
 
 pub fn write_message<W: Write>(writer: &mut W, message: &Value) -> io::Result<()> {
-    let body =
-        serde_json::to_vec(message).map_err(|error| io::Error::new(io::ErrorKind::Other, error))?;
+    let body = serde_json::to_vec(message).map_err(io::Error::other)?;
     write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
     writer.write_all(&body)?;
     writer.flush()

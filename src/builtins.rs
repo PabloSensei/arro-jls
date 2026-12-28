@@ -943,6 +943,15 @@ impl BuiltinIndex {
         loaded
     }
 
+    /// Simple names of the embedded generic types (for raw type inspections).
+    pub fn generic_type_names(&self) -> Vec<String> {
+        self.types
+            .iter()
+            .filter(|ty| !ty.type_params.is_empty())
+            .map(|ty| ty.name.clone())
+            .collect()
+    }
+
     pub fn types(&self) -> impl Iterator<Item = &BuiltinType> {
         self.types.iter().map(|ty| ty.as_ref())
     }
@@ -1498,6 +1507,42 @@ fn find_simple_locked(state: &mut ExternalState, simple: &str) -> Option<Arc<Bui
     Some(ty)
 }
 
+/// JDK module names available from the configured JDK (jmods directory).
+pub fn module_names(prefix: &str) -> Vec<String> {
+    let index = builtins();
+    let Ok(state) = index.external.read() else {
+        return Vec::new();
+    };
+    let Some(dir) = &state.jmods_dir else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.strip_suffix(".jmod").map(str::to_owned)
+        })
+        .filter(|name| name.starts_with(prefix))
+        .collect();
+    names.sort();
+    names
+}
+
+/// The jmod file of a JDK module, when the configured JDK provides it.
+pub fn module_origin(name: &str) -> Option<PathBuf> {
+    let index = builtins();
+    let state = index.external.read().ok()?;
+    let path = state.jmods_dir.as_ref()?.join(format!("{name}.jmod"));
+    path.is_file().then_some(path)
+}
+
+pub fn generic_type_names() -> Vec<String> {
+    builtins().generic_type_names()
+}
+
 /// Collects external class FQNs matching `prefix` for import completion.
 pub fn external_import_candidates(prefix: &str, limit: usize) -> Vec<(String, SymbolKind)> {
     let index = builtins();
@@ -1585,6 +1630,64 @@ fn class_entry_to_fqn(entry: &str) -> Option<String> {
         return None;
     }
     Some(stem.replace('/', "."))
+}
+
+/// External classes whose simple name contains `query` (case-insensitive), for
+/// `workspace/symbol`. Only called for queries that look like a type name.
+pub fn search_external_symbols(query: &str, limit: usize) -> Vec<(String, SymbolKind)> {
+    let index = builtins();
+    let needle = query.to_lowercase();
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    for ty in &index.types {
+        if ty.name.to_lowercase().contains(&needle)
+            && seen.insert(ty.package.clone() + "." + &ty.name)
+        {
+            let fqn = if ty.package.is_empty() {
+                ty.name.clone()
+            } else {
+                format!("{}.{}", ty.package, ty.name)
+            };
+            result.push((fqn, ty.kind));
+            if result.len() >= limit {
+                return result;
+            }
+        }
+    }
+    let Ok(mut state) = index.external.write() else {
+        return result;
+    };
+    if state.is_empty() {
+        return result;
+    }
+    build_simple_index_locked(&mut state);
+    let locations: Vec<(String, ClassLocation)> = state
+        .simple_index
+        .as_ref()
+        .into_iter()
+        .flat_map(|entries| entries.iter())
+        .filter(|(simple, _)| simple.to_lowercase().contains(&needle))
+        .take(limit.saturating_sub(result.len()))
+        .map(|(simple, location)| (simple.clone(), location.clone()))
+        .collect();
+    for (simple, location) in locations {
+        if let Some(ty) = load_type_from_location(&mut state, &location) {
+            let fqn = if ty.package.is_empty() {
+                ty.name.clone()
+            } else {
+                format!("{}.{}", ty.package, ty.name)
+            };
+            if seen.insert(fqn.clone()) {
+                result.push((fqn, ty.kind));
+            }
+        } else if seen.insert(simple.clone()) {
+            result.push((simple, SymbolKind::Class));
+        }
+        if result.len() >= limit {
+            break;
+        }
+    }
+    result
 }
 
 /// Physical archive/container kind holding an external class.

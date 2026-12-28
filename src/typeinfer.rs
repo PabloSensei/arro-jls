@@ -1627,6 +1627,17 @@ impl Engine<'_> {
         modifiers.iter().any(|m| matches!(m, Modifier::Final(_)))
     }
 
+    fn has_deprecated(modifiers: &[Modifier]) -> bool {
+        modifiers.iter().any(|modifier| match modifier {
+            Modifier::Annotation(annotation) => annotation
+                .path()
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident.name == "Deprecated"),
+            _ => false,
+        })
+    }
+
     fn has_abstract(modifiers: &[Modifier]) -> bool {
         modifiers.iter().any(|m| matches!(m, Modifier::Abstract(_)))
     }
@@ -1818,7 +1829,7 @@ impl Engine<'_> {
             visibility: method_visibility,
             is_abstract,
             is_default,
-            is_deprecated: false,
+            is_deprecated: Self::has_deprecated(&method.modifiers),
             is_varargs,
             type_params: method_params,
             params,
@@ -4258,7 +4269,22 @@ impl Engine<'_> {
                 );
                 return field.field_type();
             }
-            if self.receiver_is_known(class_ty) {
+            let unresolved_import = if let Expr::Ident(ident) = access.target.as_ref() {
+                self.imports.iter().any(|import| {
+                    !import.is_static
+                        && !import.is_wildcard
+                        && import.simple_name == ident.name
+                        && crate::semantic::resolve_fqn_type(&import.path).is_none()
+                        && {
+                            let index = crate::builtins::builtins();
+                            index.find_fqn(&import.path).is_none()
+                                && index.find_external_fqn(&import.path).is_none()
+                        }
+                })
+            } else {
+                false
+            };
+            if !unresolved_import && self.receiver_is_known(class_ty) {
                 self.report_span(
                     access.field.span(),
                     "unresolved-field",
@@ -8458,6 +8484,61 @@ class Test {
             .find(|call| call.name == "of")
             .unwrap();
         assert!(call.chosen.is_some());
+    }
+
+    #[test]
+    fn raw_generic_erases_only_when_enabled_for_debugger() {
+        crate::builtins::builtins();
+        let src = r#"
+class Box<T> {
+  T value;
+  T get() { return value; }
+}
+class Table<R, C, V> {
+  static <R, C, V> Table<R, C, V> create() { return new Table<>(); }
+}
+class Test {
+  Table<String, Integer, Character> make() {
+    Table<String, Integer, Character> table = Table.create();
+    return table;
+  }
+  @SuppressWarnings("rawtypes")
+  Object raw() {
+    Box box = new Box();
+    return box.get();
+  }
+}
+"#;
+        let (model, issue) = SemanticModel::parse_with_error_analyzed(src);
+        let model = model.unwrap();
+        assert!(issue.is_none(), "unexpected issue: {issue:?}");
+        let analysis = model.analysis.as_ref().unwrap();
+        let create = analysis
+            .calls
+            .iter()
+            .find(|call| call.name == "create")
+            .unwrap();
+        assert_eq!(
+            ty::render_type(create.return_ty),
+            "Table<String, Integer, Character>"
+        );
+        let get = analysis
+            .calls
+            .iter()
+            .find(|call| call.name == "get")
+            .unwrap();
+        assert_eq!(ty::render_type(get.return_ty), "unknown");
+
+        let (model, issue) = ty::with_raw_erasure(|| SemanticModel::parse_with_error_analyzed(src));
+        let model = model.unwrap();
+        assert!(issue.is_none(), "unexpected issue: {issue:?}");
+        let analysis = model.analysis.as_ref().unwrap();
+        let get = analysis
+            .calls
+            .iter()
+            .find(|call| call.name == "get")
+            .unwrap();
+        assert_eq!(ty::render_type(get.return_ty), "Object");
     }
 
     #[test]

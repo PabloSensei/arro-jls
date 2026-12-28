@@ -90,6 +90,7 @@ impl Client {
         );
         assert_eq!(result["capabilities"]["definitionProvider"], true);
         self.notify("initialized", json!({}));
+        let _ = self.request("workspace/symbol", json!({"query": "__index_ready__"}));
     }
 
     fn recv_diagnostics(&mut self, uri: &str, version: Option<i64>) -> Value {
@@ -625,7 +626,7 @@ fn missing_semicolon_and_paren_report_at_previous_token() {
 fn semantic_diagnostics_are_suppressed_only_for_the_broken_statement() {
     let root = project_dir("statement-scope");
     let path = root.join("Use.java");
-    let text = "package demo;\npublic class Use {\n    void run(Owner owner) { String bad = 1; owner.getLastName(). }\n}\n";
+    let text = "package demo;\npublic class Use {\n    void run(String owner) { String bad = 1; owner.getLastName(). }\n}\n";
     std::fs::write(&path, text).unwrap();
     let uri = file_uri(&path);
     let mut client = Client::start();
@@ -671,7 +672,7 @@ fn large_file_with_error_is_bounded_and_keeps_positions() {
     let methods = 5000usize;
     for index in 0..methods {
         if index == 2500 {
-            text.push_str("    void broken(Owner owner) {\n        owner.getLastName().\n    }\n");
+            text.push_str("    void broken(String owner) {\n        owner.getLastName().\n    }\n");
         } else {
             text.push_str(&format!(
                 "    int method{index}(int value) {{ return value + {index}; }}\n"

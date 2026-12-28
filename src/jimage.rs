@@ -452,9 +452,9 @@ mod tests {
         let mut locations = vec![0u8];
         let base_offset = 1usize;
         let extension_offset = 5usize;
-        locations.extend_from_slice(&[(3 << 3) | 0, base_offset as u8]);
-        locations.extend_from_slice(&[(4 << 3) | 0, extension_offset as u8]);
-        locations.extend_from_slice(&[(7 << 3) | 0, 4]);
+        locations.extend_from_slice(&[3 << 3, base_offset as u8]);
+        locations.extend_from_slice(&[4 << 3, extension_offset as u8]);
+        locations.extend_from_slice(&[7 << 3, 4]);
         locations.push(0);
         let strings = b"\0Foo\0class\0";
         let data = b"ABCD";

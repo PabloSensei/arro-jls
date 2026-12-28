@@ -71,6 +71,21 @@ impl Client {
         self.send(&json!({"jsonrpc": "2.0", "method": method, "params": params}));
     }
 
+    fn request_collect(&mut self, method: &str, params: Value) -> (Value, Vec<Value>) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        let mut notifications = Vec::new();
+        loop {
+            let message = self.recv();
+            if message.get("id").and_then(Value::as_i64) == Some(id) {
+                assert!(message.get("error").is_none(), "{message}");
+                return (message["result"].clone(), notifications);
+            }
+            notifications.push(message);
+        }
+    }
+
     fn request(&mut self, method: &str, params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
@@ -97,6 +112,14 @@ impl Client {
         assert_eq!(result["capabilities"]["definitionProvider"], true);
         assert_eq!(result["capabilities"]["referencesProvider"], true);
         self.notify("initialized", json!({}));
+        self.wait_index_ready();
+    }
+
+    /// Blocks until the server has installed the workspace index. Diagnostics
+    /// published before this point only contain checks that need no project
+    /// index, so tests comparing full diagnostics wait for this state first.
+    fn wait_index_ready(&mut self) {
+        let _ = self.request("workspace/symbol", json!({"query": "__index_ready__"}));
     }
 
     /// Reads notifications until the diagnostics publication that matches `version`
@@ -113,21 +136,13 @@ impl Client {
                 .get("version")
                 .and_then(Value::as_i64);
             if published_version == version {
-                let mut diagnostics = notification["params"]["diagnostics"].clone();
-                if let Some(items) = diagnostics.as_array_mut() {
-                    items.retain(|item| {
-                        !matches!(
-                            item.get("code").and_then(Value::as_str),
-                            Some(
-                                "unused-variable"
-                                    | "unused-private-member"
-                                    | "deprecated"
-                                    | "unchecked"
-                            )
-                        )
-                    });
+                if version.is_some() {
+                    assert!(
+                        notification["params"].get("version").is_some(),
+                        "open publication without version: {notification}"
+                    );
                 }
-                return diagnostics;
+                return filter_reported_diagnostics(notification["params"]["diagnostics"].clone());
             }
         }
     }
@@ -186,6 +201,125 @@ fn project_dir(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
+}
+
+fn filter_reported_diagnostics(mut diagnostics: Value) -> Value {
+    if let Some(items) = diagnostics.as_array_mut() {
+        items.retain(|item| {
+            !matches!(
+                item.get("code").and_then(Value::as_str),
+                Some("unused-variable" | "unused-private-member" | "deprecated" | "unchecked")
+            )
+        });
+    }
+    diagnostics
+}
+
+fn read_lsp_message(reader: &mut impl BufRead) -> Option<Value> {
+    let mut length = 0usize;
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).ok()?;
+        if read == 0 {
+            return None;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            if length == 0 {
+                continue;
+            }
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().ok()?;
+        }
+    }
+    let mut body = vec![0u8; length];
+    reader.read_exact(&mut body).ok()?;
+    serde_json::from_slice(&body).ok()
+}
+
+/// A client whose stdout is drained on a worker thread, so a test can send a
+/// burst of notifications while the server publishes diagnostics.
+struct AsyncClient {
+    child: Child,
+    stdin: ChildStdin,
+    messages: std::sync::mpsc::Receiver<Value>,
+    next_id: i64,
+}
+
+impl AsyncClient {
+    fn start() -> Self {
+        let exe = env!("CARGO_BIN_EXE_arro-jls");
+        let mut child = Command::new(exe)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let (tx, messages) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while let Some(message) = read_lsp_message(&mut reader) {
+                if tx.send(message).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            messages,
+            next_id: 1,
+        }
+    }
+
+    fn notify(&mut self, method: &str, params: Value) {
+        let message = json!({"jsonrpc": "2.0", "method": method, "params": params});
+        let body = serde_json::to_vec(&message).unwrap();
+        write!(self.stdin, "Content-Length: {}\r\n\r\n", body.len()).unwrap();
+        self.stdin.write_all(&body).unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> (Value, Vec<Value>) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let body = serde_json::to_vec(&message).unwrap();
+        write!(self.stdin, "Content-Length: {}\r\n\r\n", body.len()).unwrap();
+        self.stdin.write_all(&body).unwrap();
+        self.stdin.flush().unwrap();
+        let mut notifications = Vec::new();
+        loop {
+            let message = self
+                .messages
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("server stopped responding");
+            if message.get("id").and_then(Value::as_i64) == Some(id) {
+                assert!(message.get("error").is_none(), "{message}");
+                return (message["result"].clone(), notifications);
+            }
+            notifications.push(message);
+        }
+    }
+
+    fn recv(&mut self) -> Value {
+        self.messages
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("server stopped responding")
+    }
+
+    fn shutdown(mut self) {
+        let (result, _) = self.request("shutdown", Value::Null);
+        assert!(result.is_null());
+        self.notify("exit", Value::Null);
+        let status = self.child.wait().unwrap();
+        assert!(status.success(), "{status:?}");
+    }
 }
 
 fn position_at_byte(text: &str, byte: usize) -> Value {
@@ -903,6 +1037,7 @@ fn jdk_builtins_hover_definition_and_completion() {
                     || uri.ends_with(".jmod")
                     || uri.ends_with(".jar")
                     || uri.ends_with("/modules")
+                    || uri.starts_with("jdt://")
             }),
         "{definition}"
     );
@@ -1022,6 +1157,7 @@ fn static_import_resolution_import_completion_and_diagnostics() {
                     || uri.ends_with(".jmod")
                     || uri.ends_with(".jar")
                     || uri.ends_with("/modules")
+                    || uri.starts_with("jdt://")
             }),
         "{definition}"
     );
@@ -1700,7 +1836,7 @@ fn formatting_returns_full_document_edit_and_is_idempotent() {
         "textDocument/formatting",
         json!({
             "textDocument": {"uri": uri},
-            "options": {"tabSize": 4, "insertSpaces": true}
+            "options": {"tabSize": 2, "insertSpaces": false}
         }),
     );
     let edits = edits.as_array().unwrap();
@@ -1712,7 +1848,7 @@ fn formatting_returns_full_document_edit_and_is_idempotent() {
     let formatted = edits[0]["newText"].as_str().unwrap();
     assert_eq!(
         formatted,
-        "package demo;\nclass Messy {\n    void run() {\n        int x = 1;\n\n        if (x > 0) {\n            x--;\n        }\n    }\n}\n"
+        "package demo;\nclass Messy {\n\tvoid run() {\n\t\tint x = 1;\n\n\t\tif (x > 0) {\n\t\t\tx--;\n\t\t}\n\t}\n}\n"
     );
     let diagnostics = client.change(&uri, 2, formatted);
     assert_eq!(diagnostics, json!([]));
@@ -1720,7 +1856,7 @@ fn formatting_returns_full_document_edit_and_is_idempotent() {
         "textDocument/formatting",
         json!({
             "textDocument": {"uri": uri},
-            "options": {"tabSize": 4, "insertSpaces": true}
+            "options": {"tabSize": 2, "insertSpaces": false}
         }),
     );
     assert_eq!(edits, json!([]));
@@ -1737,7 +1873,13 @@ fn code_action_generates_override_and_implement_stubs() {
     let uri = file_uri(&path);
     let mut client = Client::start();
     client.initialize(&root);
-    assert_eq!(client.open(&uri, source), json!([]));
+    let diagnostics = client.open(&uri, source);
+    assert_eq!(diagnostics.as_array().unwrap().len(), 1, "{diagnostics}");
+    assert_eq!(diagnostics[0]["code"], "abstract-missing");
+    assert_eq!(
+        diagnostics[0]["message"],
+        "Impl is not abstract and does not override abstract method greet()"
+    );
     let impl_pos = position_of(source, "Impl", 0);
     let actions = client.request(
         "textDocument/codeAction",
@@ -2404,16 +2546,23 @@ fn external_jar_and_fake_jdk_types_resolve_for_hover_completion_and_inference() 
         }),
     );
     let uri_value = definition[0]["uri"].as_str().unwrap_or("");
-    assert!(
-        uri_value.ends_with("/Box.java"),
-        "expected extracted source definition, got {definition}"
-    );
-    // A Windows URI carries one more slash in front of the drive letter.
-    let prefix = if cfg!(windows) { "file:///" } else { "file://" };
-    let local_source = uri_value.strip_prefix(prefix).unwrap_or(uri_value);
-    let source_text = std::fs::read_to_string(local_source).unwrap();
+    let source_text = if uri_value.starts_with("jdt://") {
+        client
+            .request("java/classFileContents", json!({"uri": uri_value}))
+            .as_str()
+            .unwrap_or("")
+            .to_owned()
+    } else {
+        assert!(
+            uri_value.ends_with("/Box.java"),
+            "expected a class-file contents definition, got {definition}"
+        );
+        let prefix = if cfg!(windows) { "file:///" } else { "file://" };
+        let local_source = uri_value.strip_prefix(prefix).unwrap_or(uri_value);
+        std::fs::read_to_string(local_source).unwrap()
+    };
     assert!(source_text.contains("public T get()"), "{source_text}");
-    let get_line = position_of(box_source, "public T get()", 0)["line"]
+    let get_line = position_of(&source_text, "public T get()", 0)["line"]
         .as_u64()
         .unwrap();
     assert_eq!(
@@ -2430,9 +2579,16 @@ fn external_jar_and_fake_jdk_types_resolve_for_hover_completion_and_inference() 
     );
     let uri_value = definition[0]["uri"].as_str().unwrap_or("");
     assert!(
-        uri_value.ends_with("/fake.jmod"),
-        "expected jmod definition, got {definition}"
+        uri_value.ends_with("/fake.jmod") || uri_value.starts_with("jdt://"),
+        "expected a jmod or class-file outline definition, got {definition}"
     );
+    if uri_value.starts_with("jdt://") {
+        let contents = client.request("java/classFileContents", json!({"uri": uri_value}));
+        assert!(
+            contents.as_str().unwrap_or("").contains("FakeDate"),
+            "outline: {contents}"
+        );
+    }
 
     let links = client.request(
         "textDocument/documentLink",
@@ -2635,7 +2791,15 @@ fn cross_file_type_references_and_rename() {
             "newName": "User"
         }),
     );
-    let changes = rename["changes"].as_object().unwrap();
+    let mut changes = serde_json::Map::new();
+    for operation in rename["documentChanges"].as_array().unwrap() {
+        if let Some(document_uri) = operation
+            .pointer("/textDocument/uri")
+            .and_then(Value::as_str)
+        {
+            changes.insert(document_uri.to_owned(), operation["edits"].clone());
+        }
+    }
     assert_eq!(changes.len(), 3, "{rename}");
     assert_eq!(
         changes
@@ -2669,6 +2833,18 @@ fn cross_file_type_references_and_rename() {
             assert_eq!(edit["newText"], "User");
         }
     }
+    assert!(
+        rename["documentChanges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|operation| operation["kind"] == "rename"
+                && operation["newUri"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("/User.java")),
+        "{rename}"
+    );
 
     client.close_document(&use_uri);
     client.close_document(&person_uri);
@@ -3262,6 +3438,7 @@ fn diagnostics_for_incompatible_types_in_initializers_and_assignments() {
             "incompatible types: Animal cannot be converted to Dog",
             "incompatible types: String cannot be converted to int",
             "incompatible types: Dog cannot be converted to Rock",
+            "cannot find symbol: class External",
             "incompatible types: int cannot be converted to External",
         ],
         "{diagnostics}"
@@ -3283,7 +3460,7 @@ fn diagnostics_for_incompatible_types_in_initializers_and_assignments() {
         .replace("Dog dog = new Animal();", "Dog dog = new Dog();")
         .replace("good = \"oops\";", "good = 3;")
         .replace("Rock rock = new Dog();", "Rock rock = new Rock();")
-        .replace("External unknown = 1;", "External unknown = null;");
+        .replace("External unknown = 1;", "");
     let diagnostics = client.change(&uri, 2, &fixed);
     assert_eq!(diagnostics, json!([]));
 
@@ -3309,18 +3486,18 @@ fn diagnostics_for_returns_flow_and_call_arguments() {
     for expected in [
         "incompatible types: int cannot be converted to String",
         "missing return value",
-        "cannot return a value from void method",
+        "incompatible types: unexpected return value",
         "missing return statement",
-        "no suitable method 'add' for 1 argument(s)",
-        "no suitable method 'add' for arguments (int, String)",
-        "no suitable method 'add' for 3 argument(s)",
-        "no suitable method 'label' for arguments (String)",
-        "no suitable method 'label' for 2 argument(s)",
-        "no suitable method 'add' for arguments (String, int)",
-        "no suitable constructor for 'Thing' with 0 argument(s)",
-        "no suitable constructor for 'Thing' with arguments (String)",
-        "no suitable constructor for 'Thing' with 2 argument(s)",
-        "no suitable constructor for 'Empty' with 1 argument(s)",
+        "no suitable method found for add",
+        "no suitable method found for add",
+        "no suitable method found for add",
+        "no suitable method found for label",
+        "no suitable method found for label",
+        "no suitable method found for add",
+        "no suitable constructor found for Thing",
+        "no suitable constructor found for Thing",
+        "no suitable constructor found for Thing",
+        "no suitable constructor found for Empty",
     ] {
         assert!(
             messages.contains(&expected),
@@ -3473,9 +3650,26 @@ fn diagnostics_for_unresolved_members_on_closed_local_types() {
     assert_eq!(
         messages,
         vec![
-            "cannot find method 'missing' in 'Service'",
-            "cannot find field 'missingField' in 'Service'",
-            "cannot find method 'missingChild' in 'Child'",
+            "cannot find symbol: method missing",
+            "cannot find symbol: variable missingField",
+            "cannot find symbol: method missingChild",
+            "cannot find symbol: method missingOnOpenType",
+            "cannot find symbol: method missingOnExternalHierarchy",
+        ],
+        "{diagnostics}"
+    );
+    let codes: Vec<&str> = items
+        .iter()
+        .filter_map(|item| item["code"].as_str())
+        .collect();
+    assert_eq!(
+        codes,
+        vec![
+            "unresolved-method",
+            "unresolved-field",
+            "unresolved-method",
+            "unresolved-method",
+            "unresolved-method",
         ],
         "{diagnostics}"
     );
@@ -3538,7 +3732,7 @@ fn diagnostics_for_unresolved_members_on_closed_local_types() {
         "{action}"
     );
 
-    // Open-world receivers (JDK/workspace/external supertypes) are never flagged.
+    // Unknown members on known receiver types keep the same canonical wording.
     let open_world = "package demo;\n\nimport java.util.List;\n\nclass Wrapper extends java.lang.Exception {\n}\n\npublic class Open {\n    void run(List<String> list, Wrapper wrapper) {\n        list.anyUnknownJdkMethod();\n        wrapper.anyUnknownExternalMethod();\n    }\n}\n";
     let diagnostics = client.change(&uri, 2, open_world);
     let messages: Vec<&str> = diagnostics
@@ -3564,7 +3758,7 @@ fn diagnostics_for_unresolved_members_on_closed_local_types() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|item| item["message"] == "cannot find method 'missing' in 'Service'"),
+            .any(|item| item["message"] == "cannot find symbol: method missing"),
         "{diagnostics}"
     );
 
@@ -4146,8 +4340,21 @@ fn completion_offers_override_and_implement_stubs() {
     let uri = file_uri(&path);
     let mut client = Client::start();
     client.initialize(&root);
-    assert_eq!(client.open(&uri, text), json!([]));
-
+    let diagnostics = client.open(&uri, text);
+    let messages: Vec<&str> = diagnostics
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["message"].as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        vec![
+            "Impl is not abstract and does not override abstract method greet()",
+            "Worker is not abstract and does not override abstract method run()",
+        ],
+        "{diagnostics}"
+    );
     let completion_at = |client: &mut Client, cursor: usize| -> Value {
         client.request(
             "textDocument/completion",
@@ -4536,11 +4743,7 @@ fn diagnostics_for_unresolved_imports_and_types_with_quickfixes() {
     let uri = file_uri(&use_path);
     let mut client = Client::start();
     client.initialize(&root);
-    assert_eq!(client.open(&uri, text), json!([]));
-
-    // Unresolved checks are lazy: they activate once the workspace is indexed.
-    let _ = client.request("workspace/symbol", json!({"query": ""}));
-    let diagnostics = client.change(&uri, 2, text);
+    let diagnostics = client.open(&uri, text);
     let items = diagnostics.as_array().unwrap();
     let unresolved: Vec<(String, String)> = items
         .iter()
@@ -4570,9 +4773,9 @@ fn diagnostics_for_unresolved_imports_and_types_with_quickfixes() {
             "unresolved-import",
             "cannot resolve import 'model.Person.absent'",
         ),
-        ("unresolved-type", "cannot resolve type 'MissingType'"),
-        ("unresolved-type", "cannot resolve type 'OtherMissing'"),
-        ("unresolved-type", "cannot resolve type 'FakeException'"),
+        ("unresolved-type", "cannot find symbol: class MissingType"),
+        ("unresolved-type", "cannot find symbol: class OtherMissing"),
+        ("unresolved-type", "cannot find symbol: class FakeException"),
     ];
     for (code, message) in expected {
         assert!(
@@ -4654,7 +4857,7 @@ fn diagnostics_for_unresolved_imports_and_types_with_quickfixes() {
 
     // Wildcard imports suppress unresolved-type false positives.
     let wildcard = "package app;\n\nimport java.util.*;\n\npublic class Use {\n    UnknownFromWildcard value;\n}\n";
-    let diagnostics = client.change(&uri, 3, wildcard);
+    let diagnostics = client.change(&uri, 2, wildcard);
     assert!(
         !diagnostics
             .as_array()
@@ -4666,7 +4869,7 @@ fn diagnostics_for_unresolved_imports_and_types_with_quickfixes() {
 
     // Resolved imports/types clear all diagnostics after the workspace index.
     let fixed = "package app;\n\nimport java.util.List;\nimport model.Person;\n\npublic class Use {\n    List<String> names;\n    Person person;\n}\n";
-    let diagnostics = client.change(&uri, 4, fixed);
+    let diagnostics = client.change(&uri, 3, fixed);
     assert_eq!(diagnostics, json!([]));
 
     client.close_document(&uri);
@@ -5124,7 +5327,7 @@ fn refactor_extract_variable_constant_method_and_inline() {
         }),
     );
     let action = find_action(&actions, "Extract variable 'extracted'");
-    assert_eq!(action["kind"], "refactor.extract");
+    assert_eq!(action["kind"], "refactor.extract.variable");
     let edits = action["edit"]["changes"][&uri].as_array().unwrap();
     assert_eq!(edits.len(), 2, "{edits:?}");
     let insertion = edits
@@ -5316,11 +5519,7 @@ fn diagnostics_for_unresolved_names_and_unqualified_methods() {
     let uri = file_uri(&path);
     let mut client = Client::start();
     client.initialize(&root);
-    assert_eq!(client.open(&uri, text), json!([]));
-
-    // Unresolved name/method checks activate after workspace indexing.
-    let _ = client.request("workspace/symbol", json!({"query": ""}));
-    let diagnostics = client.change(&uri, 2, text);
+    let diagnostics = client.open(&uri, text);
     let items = diagnostics.as_array().unwrap();
     let unresolved: Vec<(String, String)> = items
         .iter()
@@ -5340,16 +5539,16 @@ fn diagnostics_for_unresolved_names_and_unqualified_methods() {
         unresolved
             .iter()
             .filter(|(code, message)| code == "unresolved-name"
-                && message == "cannot resolve name 'missingVariable'")
+                && message == "cannot find symbol: variable missingVariable")
             .count(),
         2,
         "{diagnostics}"
     );
     for expected in [
-        ("unresolved-name", "cannot resolve name 'missingArg'"),
+        ("unresolved-name", "cannot find symbol: variable missingArg"),
         (
             "unresolved-method",
-            "cannot find method 'missingCall' in 'Checks'",
+            "cannot find symbol: method missingCall",
         ),
     ] {
         assert!(
@@ -5409,7 +5608,7 @@ fn diagnostics_for_unresolved_names_and_unqualified_methods() {
 
     // Open-world hierarchies never report unresolved names/methods.
     let open_world = "package demo;\n\npublic class Checks extends java.lang.Exception {\n    void run() {\n        int x = unknownField;\n        unknownField = 1;\n        missingExternalMethod();\n    }\n}\n";
-    let diagnostics = client.change(&uri, 3, open_world);
+    let diagnostics = client.change(&uri, 2, open_world);
     let unresolved: Vec<&str> = diagnostics
         .as_array()
         .unwrap()
@@ -5427,7 +5626,7 @@ fn diagnostics_for_unresolved_names_and_unqualified_methods() {
 
     // Pattern variables are conservatively not flagged as unresolved names.
     let pattern = "package demo;\n\npublic class Checks {\n    void run(Object o) {\n        if (o instanceof String text) {\n            int n = text.length();\n        }\n    }\n}\n";
-    let diagnostics = client.change(&uri, 4, pattern);
+    let diagnostics = client.change(&uri, 3, pattern);
     assert!(
         !diagnostics.as_array().unwrap().iter().any(|item| {
             item["code"]
@@ -5792,9 +5991,9 @@ fn diagnostics_for_unhandled_checked_exceptions() {
     assert_eq!(
         messages,
         vec![
-            "unhandled exception type 'LocalChecked'",
-            "unhandled exception type 'LocalChecked'",
-            "overridden method does not throw 'Exception'"
+            "unreported exception LocalChecked; must be caught or declared to be thrown",
+            "unreported exception LocalChecked; must be caught or declared to be thrown",
+            "overridden method does not throw Exception"
         ],
         "{diagnostics}"
     );
@@ -6278,4 +6477,940 @@ public class UseLang {
     assert_eq!(diagnostics, json!([]));
     client.close_document(&use_uri);
     client.shutdown();
+}
+
+#[test]
+fn formatting_uses_client_and_project_options_and_only_changes_whitespace() {
+    let root = project_dir("formatting-options");
+    std::fs::create_dir_all(root.join(".idea/codeStyles")).unwrap();
+    std::fs::write(
+        root.join(".idea/codeStyles/Project.xml"),
+        r#"<code_scheme name="Project">
+  <option name="RIGHT_MARGIN" value="100" />
+  <codeStyleSettings language="JAVA">
+    <option name="INDENT_SIZE" value="2" />
+    <option name="CONTINUATION_INDENT_SIZE" value="4" />
+    <option name="TAB_SIZE" value="2" />
+    <option name="USE_TAB_CHARACTER" value="true" />
+  </codeStyleSettings>
+</code_scheme>
+"#,
+    )
+    .unwrap();
+    let path = root.join("Formatting.java");
+    let text = "package demo;\nclass Formatting {\nvoid f(int a,int b) {\nint x=a+b;\nSystem.out.println(x);\n}\n}\n";
+    let uri = file_uri(&path);
+    std::fs::write(&path, text).unwrap();
+    let mut client = Client::start();
+    client.initialize(&root);
+    client.open(&uri, text);
+    let edits = client.request(
+        "textDocument/formatting",
+        json!({"textDocument": {"uri": uri}, "options": {"tabSize": 2, "insertSpaces": false}}),
+    );
+    let edits = edits.as_array().unwrap();
+    assert_eq!(edits.len(), 1, "{edits:?}");
+    let formatted = edits[0]["newText"].as_str().unwrap().to_owned();
+    assert!(
+        formatted.contains("\tvoid f(int a, int b) {"),
+        "{formatted}"
+    );
+    assert!(formatted.contains("\t\tint x = a + b;"), "{formatted}");
+    let strip = |value: &str| {
+        value
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>()
+    };
+    assert_eq!(strip(&formatted), strip(text));
+    // Second formatting request changes nothing (idempotent).
+    client.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": {"uri": uri, "version": 2},
+            "contentChanges": [{"text": formatted}]
+        }),
+    );
+    let _ = client.recv_diagnostics(&uri, Some(2));
+    let again = client.request(
+        "textDocument/formatting",
+        json!({"textDocument": {"uri": uri}, "options": {"tabSize": 2, "insertSpaces": false}}),
+    );
+    assert_eq!(again, json!([]), "{again}");
+    // Range formatting of one line keeps the rest of the file untouched.
+    let range = client.request(
+        "textDocument/rangeFormatting",
+        json!({
+            "textDocument": {"uri": uri},
+            "range": {"start": {"line": 3, "character": 0}, "end": {"line": 3, "character": 17}},
+            "options": {"tabSize": 2, "insertSpaces": false}
+        }),
+    );
+    assert!(range.is_array(), "{range}");
+    // On-type formatting answers edits for the current line.
+    let on_type = client.request(
+        "textDocument/onTypeFormatting",
+        json!({
+            "textDocument": {"uri": uri},
+            "position": {"line": 3, "character": 16},
+            "ch": "}",
+            "options": {"tabSize": 2, "insertSpaces": false}
+        }),
+    );
+    assert!(on_type.is_array(), "{on_type}");
+    client.shutdown();
+}
+
+#[test]
+fn hover_is_not_blocked_by_the_background_pass() {
+    let root = project_dir("background-responsiveness");
+    let main_path = root.join("Main.java");
+    let main_text = "package demo;
+class Main { int value() { return 1; } }
+";
+    std::fs::write(&main_path, main_text).unwrap();
+    let mut heavy = String::from(
+        "package demo;
+class Heavy {
+",
+    );
+    for index in 0..2000 {
+        heavy.push_str(&format!(
+            "    int method{index}() {{ var list = new java.util.ArrayList<String>(); list.add(\"x\"); for (var item : list) {{ if (item.isEmpty()) return {index}; }} return list.size(); }}
+"
+        ));
+    }
+    heavy.push_str(
+        "}
+",
+    );
+    std::fs::write(root.join("Heavy.java"), heavy).unwrap();
+    let bad_path = root.join("ZZBad.java");
+    std::fs::write(
+        &bad_path,
+        "package demo;
+class ZZBad { void f( {
+}
+",
+    )
+    .unwrap();
+    let bad_uri = file_uri(&bad_path);
+    let main_uri = file_uri(&main_path);
+    let mut client = Client::start();
+    client.initialize(&root);
+    client.open(&main_uri, main_text);
+    // Waiting for a workspace request makes sure the scan finished and the
+    // background full-diagnostics job has been queued.
+    client.request("workspace/symbol", json!({"query": "__background_probe__"}));
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let mut slowest = std::time::Duration::ZERO;
+    for _ in 0..8 {
+        let started = std::time::Instant::now();
+        let hover = client.request(
+            "textDocument/hover",
+            json!({
+                "textDocument": {"uri": main_uri},
+                "position": {"line": 1, "character": 19}
+            }),
+        );
+        slowest = slowest.max(started.elapsed());
+        assert!(hover.is_object(), "{hover}");
+    }
+    assert!(
+        slowest < std::time::Duration::from_millis(250),
+        "hover waited {slowest:?} for the background pass"
+    );
+    // The bad closed file is queued after the heavy one, so its publication
+    // proves the background pass ran to completion during the hover requests.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut published = false;
+    while std::time::Instant::now() < deadline && !published {
+        let (_, notifications) =
+            client.request_collect("workspace/symbol", json!({"query": "__background_probe__"}));
+        for message in notifications {
+            if message["method"] == "textDocument/publishDiagnostics"
+                && message["params"]["uri"] == bad_uri
+                && message["params"]["diagnostics"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+            {
+                published = true;
+            }
+        }
+        if !published {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    assert!(published, "background diagnostics did not complete");
+    client.close_document(&main_uri);
+    client.shutdown();
+}
+
+#[test]
+fn closed_files_get_background_diagnostics_and_clear_after_a_fix() {
+    let root = project_dir("background-diagnostics");
+    let bad_path = root.join("Bad.java");
+    let good_path = root.join("Good.java");
+    let bad_text = "package demo;\nclass Bad {\n    void f( {\n}\n";
+    let good_text = "package demo;\nclass Good {\n    int value() { return 1; }\n}\n";
+    std::fs::write(&bad_path, bad_text).unwrap();
+    std::fs::write(&good_path, good_text).unwrap();
+    let bad_uri = file_uri(&bad_path);
+    let good_uri = file_uri(&good_path);
+    let mut client = Client::start();
+    client.initialize(&root);
+    let mut bad_diagnostics = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::time::Instant::now() < deadline && bad_diagnostics.is_none() {
+        let (_, notifications) =
+            client.request_collect("workspace/symbol", json!({"query": "__background_probe__"}));
+        for message in notifications {
+            if message["method"] == "textDocument/publishDiagnostics"
+                && message["params"]["uri"] == bad_uri
+                && message["params"]["diagnostics"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+            {
+                bad_diagnostics = Some(message["params"]["diagnostics"].clone());
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        bad_diagnostics.is_some(),
+        "closed file diagnostics did not arrive"
+    );
+    // Fix the file on disk and tell the server through watched files.
+    let fixed = "package demo;\nclass Bad {\n    void f() {}\n}\n";
+    std::fs::write(&bad_path, fixed).unwrap();
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": bad_uri, "type": 2}]}),
+    );
+    let mut cleared = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::time::Instant::now() < deadline && !cleared {
+        let (_, notifications) =
+            client.request_collect("workspace/symbol", json!({"query": "__background_probe__"}));
+        for message in notifications {
+            if message["method"] == "textDocument/publishDiagnostics"
+                && message["params"]["uri"] == bad_uri
+                && message["params"]["diagnostics"] == json!([])
+            {
+                cleared = true;
+            }
+            assert!(
+                !(message["method"] == "textDocument/publishDiagnostics"
+                    && message["params"]["uri"] == good_uri
+                    && message["params"]["diagnostics"]
+                        .as_array()
+                        .is_some_and(|items| !items.is_empty())),
+                "a clean closed file must not get diagnostics: {message}"
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        cleared,
+        "the fixed closed file did not clear its diagnostics"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn postfix_completion_settings_and_organize_imports_follow_plain_settings() {
+    let root = project_dir("parity-settings");
+    let path = root.join("Demo.java");
+    let source = "package demo;\n\nimport java.util.List;\nimport java.util.Map;\nimport java.util.Set;\n\nclass Demo {\n    Map<String, String> map;\n    Set<String> set;\n    void run(List<String> names, int count, boolean flag) {\n        names.foo();\n    }\n}\n";
+    std::fs::write(&path, source).unwrap();
+    let uri = file_uri(&path);
+    let mut client = Client::start();
+    let _ = client.request(
+        "initialize",
+        json!({
+            "rootUri": file_uri(&root),
+            "capabilities": {},
+            "initializationOptions": {
+                "java": {
+                    "completion": {
+                        "filteredTypes": ["java.awt.*"],
+                        "postfix": {"enabled": true},
+                        "importOrder": ["java.util", "com"]
+                    }
+                },
+                "importOnDemandThreshold": 3,
+                "inspections": {
+                    "org.eclipse.jdt.core.compiler.problem.unusedImport": "ignore"
+                }
+            }
+        }),
+    );
+    client.notify("initialized", json!({}));
+    client.wait_index_ready();
+    let diagnostics = client.open(&uri, source);
+    assert_eq!(diagnostics.as_array().unwrap().len(), 1, "{diagnostics}");
+    assert_eq!(diagnostics[0]["code"], "unresolved-method");
+    assert_eq!(diagnostics[0]["message"], "cannot find symbol: method foo");
+
+    let dot = position_at_byte(source, source.find("names.").unwrap() + 6);
+    let completion = client.request(
+        "textDocument/completion",
+        json!({"textDocument": {"uri": uri}, "position": dot, "context": {"triggerKind": 2, "triggerCharacter": "."}}),
+    );
+    let items = completion["items"].as_array().unwrap();
+    let postfix = |key: &str| {
+        items
+            .iter()
+            .find(|item| item["label"] == key && item["kind"] == 15)
+    };
+    let for_item = postfix("for").expect("names.for postfix item");
+    assert_eq!(for_item["filterText"], "names.for");
+    assert_eq!(for_item["insertTextFormat"], 2);
+    assert!(
+        for_item["textEdit"]["newText"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("for (var ${1:item} : names)")),
+        "{for_item}"
+    );
+    assert!(postfix("var").is_some());
+    assert!(postfix("stream").is_some());
+    assert!(postfix("fori").is_none(), "a List is not a number");
+    assert!(
+        !items.iter().any(|item| item["label"] == "Color"),
+        "filteredTypes removes java.awt.*"
+    );
+    let type_pos = position_at_byte(source, source.find("        names.foo").unwrap() + 8);
+    let type_completion = client.request(
+        "textDocument/completion",
+        json!({"textDocument": {"uri": uri}, "position": type_pos}),
+    );
+    let type_items = type_completion["items"].as_array().unwrap();
+    let list_item = type_items
+        .iter()
+        .find(|item| item["label"] == "List")
+        .expect("List type item");
+    assert!(
+        list_item["sortText"]
+            .as_str()
+            .is_some_and(|sort| sort.starts_with("300")),
+        "{list_item}"
+    );
+
+    // The three java.util imports collapse to an on-demand import.
+    let actions = client.request(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": {"uri": uri},
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+            "context": {"diagnostics": []}
+        }),
+    );
+    let organize = actions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|action| action["kind"] == "source.organizeImports")
+        .expect("organize imports action");
+    let edits = &organize["edit"]["changes"][uri.as_str()];
+    let new_text = edits[0]["newText"].as_str().unwrap();
+    assert!(new_text.contains("import java.util.*;"), "{new_text}");
+    assert!(!new_text.contains("import java.util.List;"), "{new_text}");
+    client.close_document(&uri);
+    client.shutdown();
+}
+
+#[test]
+fn inspections_report_warnings_and_can_be_disabled() {
+    let root = project_dir("inspections");
+    let path = root.join("Demo.java");
+    let uri = file_uri(&path);
+    let source = "package demo;\n\nimport java.util.List;\n\nclass Box<T> {}\n\nclass Demo implements java.io.Serializable {\n    @Deprecated\n    void old() {}\n\n    void run(List rawList, Box rawBox, int p) {\n        rawList.size();\n        p = 2;\n        old();\n        if (p > 0) { return; } else { p++; }\n        ;;\n        switch (p) { case 1: p++; case 2: break; default: break; }\n        try { p++; } catch (RuntimeException e) {} catch (Exception e2) {}\n        Object o = null;\n        o.toString();\n        new Object();\n        String a = \"x\";\n        if (a != null) { a.length(); }\n    }\n\n    public String toString() { return \"demo\"; }\n}\n";
+    let mut client = Client::start();
+    let enabled = [
+        "rawTypeReference",
+        "parameterAssignment",
+        "deprecation",
+        "missingOverrideAnnotation",
+        "unnecessaryElse",
+        "unnecessarySemicolon",
+        "fallthroughCase",
+        "hiddenCatchBlock",
+        "nullReference",
+        "unusedObjectAllocation",
+        "redundantNullCheck",
+        "missingSerialVersion",
+        "unusedParameter",
+        "unusedTypeParameter",
+        "noEffectAssignment",
+        "indirectStaticAccess",
+        "uncheckedTypeOperation",
+        "unnecessaryCast",
+        "unusedLabel",
+    ];
+    let settings: serde_json::Map<String, Value> = enabled
+        .iter()
+        .map(|key| ((*key).to_owned(), json!("warning")))
+        .collect();
+    let result = client.request(
+        "initialize",
+        json!({
+            "rootUri": file_uri(&root),
+            "capabilities": {},
+            "initializationOptions": {"inspections": settings}
+        }),
+    );
+    assert_eq!(result["capabilities"]["definitionProvider"], true);
+    client.notify("initialized", json!({}));
+    client.wait_index_ready();
+    let diagnostics = client.open(&uri, source);
+    let items = diagnostics.as_array().unwrap();
+    for item in items {
+        assert_ne!(item["severity"], 1, "inspections are warnings: {item}");
+    }
+    let codes: Vec<&str> = items
+        .iter()
+        .filter_map(|item| item["code"].as_str())
+        .collect();
+    for expected in [
+        "raw-type",
+        "parameter-assignment",
+        "deprecation",
+        "missing-override",
+        "unnecessary-else",
+        "unnecessary-semicolon",
+        "fallthrough-case",
+        "hidden-catch",
+        "null-reference",
+        "unused-object-allocation",
+        "redundant-null-check",
+        "missing-serial-version",
+        "unused-parameter",
+    ] {
+        assert!(
+            codes.contains(&expected),
+            "missing {expected}: {codes:?} in {items:#?}"
+        );
+    }
+    client.close_document(&uri);
+    client.shutdown();
+
+    let mut client = Client::start();
+    let result = client.request(
+        "initialize",
+        json!({
+            "rootUri": file_uri(&root),
+            "capabilities": {},
+            "initializationOptions": {
+                "inspections": {
+                    "org.eclipse.jdt.core.compiler.problem.rawTypeReference": "ignore"
+                }
+            }
+        }),
+    );
+    assert_eq!(result["capabilities"]["definitionProvider"], true);
+    client.notify("initialized", json!({}));
+    client.wait_index_ready();
+    let diagnostics = client.open(&uri, source);
+    assert!(
+        !diagnostics
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["code"] == "raw-type"),
+        "{diagnostics}"
+    );
+    client.close_document(&uri);
+    client.shutdown();
+}
+
+#[test]
+fn module_info_and_module_import_completion_and_navigation() {
+    let root = project_dir("module-info");
+    std::fs::create_dir_all(root.join("demo/pkg")).unwrap();
+    let package_file = root.join("demo/pkg/A.java");
+    std::fs::write(&package_file, "package demo.pkg;\nclass A {}\n").unwrap();
+    let module_path = root.join("module-info.java");
+    let module_source = "module demo.mod {\n    requires java.sql;\n    exports demo.pkg;\n    opens demo.pkg to java.base;\n}\n";
+    std::fs::write(&module_path, module_source).unwrap();
+    let module_uri = file_uri(&module_path);
+    let mut client = Client::start();
+    client.initialize(&root);
+    let diagnostics = client.open(&module_uri, module_source);
+    assert_eq!(diagnostics, json!([]), "module-info must be error free");
+
+    let complete = |client: &mut Client, needle: &str| -> Vec<String> {
+        let needle_pos = module_source.find(needle).unwrap() + needle.len();
+        let position = position_at_byte(module_source, needle_pos);
+        let result = client.request(
+            "textDocument/completion",
+            json!({"textDocument": {"uri": module_uri}, "position": position}),
+        );
+        result["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["label"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let requires = complete(&mut client, "requires java.");
+    assert!(
+        requires.iter().any(|name| name == "java.sql"),
+        "{requires:?}"
+    );
+    let exports = complete(&mut client, "exports demo.");
+    assert!(exports.iter().any(|name| name == "demo.pkg"), "{exports:?}");
+    let opens = complete(&mut client, "to java.");
+    assert!(opens.iter().any(|name| name == "java.base"), "{opens:?}");
+
+    let module_name_pos = module_source.find("java.sql").unwrap() + 2;
+    let position = position_at_byte(module_source, module_name_pos);
+    let definition = client.request(
+        "textDocument/definition",
+        json!({"textDocument": {"uri": module_uri}, "position": position}),
+    );
+    let definition = definition.as_array().expect("module definition");
+    assert!(!definition.is_empty(), "{definition:?}");
+    assert!(
+        definition[0]["uri"]
+            .as_str()
+            .is_some_and(|uri| uri.ends_with(".jmod")),
+        "{definition:?}"
+    );
+
+    let uses_path = root.join("Uses.java");
+    let uses_source =
+        "import module java.sql;\nimport java.sql.Connection;\nclass Uses { Connection c; }\n";
+    std::fs::write(&uses_path, uses_source).unwrap();
+    let uses_uri = file_uri(&uses_path);
+    client.open(&uses_uri, uses_source);
+    let import_pos = uses_source.find("import module java.").unwrap() + "import module java.".len();
+    let position = position_at_byte(uses_source, import_pos);
+    let completion = client.request(
+        "textDocument/completion",
+        json!({"textDocument": {"uri": uses_uri}, "position": position}),
+    );
+    let labels: Vec<&str> = completion["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["label"].as_str())
+        .collect();
+    assert!(labels.contains(&"java.sql"), "{labels:?}");
+    client.close_document(&module_uri);
+    client.close_document(&uses_uri);
+    client.shutdown();
+}
+
+#[test]
+fn syntax_and_local_diagnostics_arrive_without_a_workspace_index() {
+    let mut client = Client::start();
+    let result = client.request("initialize", json!({"rootUri": null, "capabilities": {}}));
+    assert_eq!(result["capabilities"]["definitionProvider"], true);
+    client.notify("initialized", json!({}));
+    let uri = "file:///virtual/NoIndex.java";
+    let text = "package demo;\nimport java.util.MissingList;\nclass LocalChecked extends Exception {}\nclass NoIndex {\n    void run() {\n        throw new LocalChecked();\n    }\n    int value = 1\n}\n";
+    client.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "java", "version": 1, "text": text}}),
+    );
+    let diagnostics = client.recv_diagnostics(uri, Some(1));
+    let items = diagnostics.as_array().unwrap();
+    assert!(
+        items.iter().any(|item| item["message"] == "';' expected"),
+        "missing syntax diagnostic: {diagnostics}"
+    );
+    let checked = items
+        .iter()
+        .find(|item| item["code"] == "checked-exception")
+        .unwrap_or_else(|| panic!("missing local checked exception: {diagnostics}"));
+    assert_eq!(
+        checked["message"],
+        "unreported exception LocalChecked; must be caught or declared to be thrown"
+    );
+    assert!(
+        items.iter().all(|item| {
+            let code = item["code"].as_str().unwrap_or("");
+            !code.starts_with("unresolved-")
+        }),
+        "project-index diagnostics leaked before the index exists: {diagnostics}"
+    );
+    client.close_document(uri);
+    client.shutdown();
+}
+
+#[test]
+fn closed_document_diagnostics_follow_the_file_on_disk() {
+    let root = project_dir("close-disk");
+    let path = root.join("A.java");
+    let disk_text = "package demo;\nclass A {\n    void broken() { int x = 1 }\n}\n";
+    std::fs::write(&path, disk_text).unwrap();
+    let uri = file_uri(&path);
+    let mut client = Client::start();
+    client.initialize(&root);
+    let clean = "package demo;\nclass A {\n    void ok() {}\n}\n";
+    assert_eq!(client.open(&uri, clean), json!([]));
+    let clean_two = "package demo;\nclass A {\n    int value = 1;\n}\n";
+    assert_eq!(client.change(&uri, 2, clean_two), json!([]));
+    client.close_document(&uri);
+    let publication = loop {
+        let notification = client.recv();
+        assert_eq!(notification["method"], "textDocument/publishDiagnostics");
+        if notification["params"]["uri"] == uri && notification["params"].get("version").is_none() {
+            break notification;
+        }
+    };
+    assert!(publication["params"].get("version").is_none());
+    let items = publication["params"]["diagnostics"].as_array().unwrap();
+    assert!(
+        items.iter().any(|item| item["message"] == "';' expected"),
+        "close did not publish disk diagnostics: {publication}"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn open_diagnostics_carry_increasing_document_versions() {
+    let root = project_dir("versioned-diagnostics");
+    let path = root.join("Versioned.java");
+    let clean = "package demo;\nclass Versioned {\n    int value() { return 1; }\n}\n";
+    let broken = "package demo;\nclass Versioned {\n    int value() { return \"bad\"; }\n}\n";
+    std::fs::write(&path, clean).unwrap();
+    let uri = file_uri(&path);
+    let mut client = Client::start();
+    client.initialize(&root);
+    let diagnostics = client.open(&uri, clean);
+    assert_eq!(diagnostics, json!([]));
+    client.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": {"uri": uri, "version": 2},
+            "contentChanges": [{"text": broken}]
+        }),
+    );
+    client.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": {"uri": uri, "version": 3},
+            "contentChanges": [{"text": clean}]
+        }),
+    );
+    let mut publications = Vec::new();
+    while publications
+        .last()
+        .and_then(|item: &Value| item["params"].get("version"))
+        != Some(&json!(3))
+    {
+        let notification = client.recv();
+        assert_eq!(notification["method"], "textDocument/publishDiagnostics");
+        if notification["params"]["uri"] == uri {
+            assert!(
+                notification["params"].get("version").is_some(),
+                "open publication without version: {notification}"
+            );
+            publications.push(notification);
+        }
+    }
+    let versions: Vec<i64> = publications
+        .iter()
+        .map(|item| item["params"]["version"].as_i64().unwrap())
+        .collect();
+    assert_eq!(versions, vec![2, 3], "{publications:?}");
+    assert!(
+        !publications[0]["params"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{publications:?}"
+    );
+    assert_eq!(publications[1]["params"]["diagnostics"], json!([]));
+    client.close_document(&uri);
+    client.shutdown();
+}
+
+struct StressRng(u64);
+
+impl StressRng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        (self.next() % bound as u64) as usize
+    }
+
+    fn shuffle(&mut self, items: &mut [usize]) {
+        for index in (1..items.len()).rev() {
+            let other = self.below(index + 1);
+            items.swap(index, other);
+        }
+    }
+}
+
+fn stress_java_text(file: usize, variant: usize) -> String {
+    let next = (file + 1) % 20;
+    let field = match variant {
+        0 => format!("    int value = {file};"),
+        1 => "    int value = \"bad\";".to_owned(),
+        _ => "    MissingType missing;".to_owned(),
+    };
+    let mut text = format!(
+        "package demo;\npublic class StressFile{file} {{\n    StressFile{next} peer;\n{field}\n"
+    );
+    for method in 0..40 {
+        text.push_str(&format!(
+            "    int method{method}(int value) {{ return value + {method}; }}\n"
+        ));
+    }
+    if variant == 2 {
+        text.push_str("    void broken() { anyMissing(); }\n");
+    }
+    text.push_str("}\n");
+    text
+}
+
+#[test]
+fn diagnostics_stay_consistent_during_scan_and_background_edits() {
+    let root = project_dir("publish-stress");
+    let paths: Vec<PathBuf> = (0..20)
+        .map(|index| root.join(format!("StressFile{index}.java")))
+        .collect();
+    let uris: Vec<String> = paths.iter().map(|path| file_uri(path)).collect();
+    let mut disk: Vec<String> = (0..20).map(|index| stress_java_text(index, 0)).collect();
+    for path in &paths {
+        let index: usize = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap()
+            .trim_start_matches("StressFile")
+            .parse()
+            .unwrap();
+        std::fs::write(path, &disk[index]).unwrap();
+    }
+    let mut client = AsyncClient::start();
+    let (initialized, _) = client.request(
+        "initialize",
+        json!({
+            "rootUri": file_uri(&root),
+            "capabilities": {
+                "textDocument": {"documentSymbol": {"hierarchicalDocumentSymbolSupport": true}}
+            }
+        }),
+    );
+    assert_eq!(initialized["capabilities"]["definitionProvider"], true);
+    client.notify("initialized", json!({}));
+
+    let mut rng = StressRng(0x9E37_79B9_7F4A_7C15);
+    let mut open = [false; 20];
+    let mut buffer: Vec<String> = disk.clone();
+    let mut version = [0i64; 20];
+    let mut seen_change = [false; 20];
+    let mut seen_save = [false; 20];
+    let mut seen_close = [false; 20];
+    let mut order: Vec<usize> = (0..20).collect();
+    rng.shuffle(&mut order);
+    for index in order {
+        version[index] = 1;
+        open[index] = true;
+        client.notify(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": uris[index],
+                    "languageId": "java",
+                    "version": version[index],
+                    "text": buffer[index]
+                }
+            }),
+        );
+    }
+
+    let mut steps = 0usize;
+    while seen_change
+        .iter()
+        .zip(&seen_save)
+        .zip(&seen_close)
+        .any(|((change, save), close)| !*change || !*save || !*close)
+    {
+        steps += 1;
+        assert!(
+            steps < 500,
+            "could not complete the random operation script"
+        );
+        let unfinished: Vec<usize> = (0..20)
+            .filter(|&index| !(seen_change[index] && seen_save[index] && seen_close[index]))
+            .collect();
+        let index = unfinished[rng.below(unfinished.len())];
+        if !open[index] {
+            version[index] += 1;
+            open[index] = true;
+            client.notify(
+                "textDocument/didOpen",
+                json!({
+                    "textDocument": {
+                        "uri": uris[index],
+                        "languageId": "java",
+                        "version": version[index],
+                        "text": buffer[index]
+                    }
+                }),
+            );
+            continue;
+        }
+        if !seen_change[index] {
+            version[index] += 1;
+            let variant = 1 + rng.below(2);
+            buffer[index] = stress_java_text(index, variant);
+            seen_change[index] = true;
+            client.notify(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": {"uri": uris[index], "version": version[index]},
+                    "contentChanges": [{"text": buffer[index]}]
+                }),
+            );
+        } else if !seen_save[index] {
+            std::fs::write(&paths[index], &buffer[index]).unwrap();
+            disk[index] = buffer[index].clone();
+            seen_save[index] = true;
+            client.notify(
+                "textDocument/didSave",
+                json!({"textDocument": {"uri": uris[index]}}),
+            );
+        } else {
+            seen_close[index] = true;
+            open[index] = false;
+            client.notify(
+                "textDocument/didClose",
+                json!({"textDocument": {"uri": uris[index]}}),
+            );
+        }
+    }
+
+    for _ in 0..20 {
+        let index = rng.below(20);
+        if !open[index] {
+            version[index] += 1;
+            open[index] = true;
+            client.notify(
+                "textDocument/didOpen",
+                json!({
+                    "textDocument": {
+                        "uri": uris[index],
+                        "languageId": "java",
+                        "version": version[index],
+                        "text": buffer[index]
+                    }
+                }),
+            );
+            continue;
+        }
+        match rng.below(3) {
+            0 => {
+                version[index] += 1;
+                let variant = rng.below(3);
+                buffer[index] = stress_java_text(index, variant);
+                client.notify(
+                    "textDocument/didChange",
+                    json!({
+                        "textDocument": {"uri": uris[index], "version": version[index]},
+                        "contentChanges": [{"text": buffer[index]}]
+                    }),
+                );
+            }
+            1 => {
+                std::fs::write(&paths[index], &buffer[index]).unwrap();
+                disk[index] = buffer[index].clone();
+                client.notify(
+                    "textDocument/didSave",
+                    json!({"textDocument": {"uri": uris[index]}}),
+                );
+            }
+            _ => {
+                open[index] = false;
+                client.notify(
+                    "textDocument/didClose",
+                    json!({"textDocument": {"uri": uris[index]}}),
+                );
+            }
+        }
+    }
+
+    let final_texts: Vec<String> = (0..20)
+        .map(|index| {
+            if open[index] {
+                buffer[index].clone()
+            } else {
+                disk[index].clone()
+            }
+        })
+        .collect();
+
+    let mut published: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+    let record = |message: &Value, published: &mut std::collections::HashMap<String, Value>| {
+        if message["method"] == "textDocument/publishDiagnostics"
+            && let Some(uri) = message.pointer("/params/uri").and_then(Value::as_str)
+        {
+            published.insert(uri.to_owned(), message["params"]["diagnostics"].clone());
+        }
+    };
+
+    let (_, notifications) =
+        client.request("workspace/symbol", json!({"query": "__stress_ready__"}));
+    for message in &notifications {
+        record(message, &mut published);
+    }
+
+    // A sentinel file queued after every earlier background job marks the end
+    // of the background pass without sleeping or polling.
+    let sentinel_path = root.join("ZZStressSentinel.java");
+    let sentinel_text =
+        "package demo;\nclass ZZStressSentinel {\n    void broken() { int x = 1 }\n}\n";
+    std::fs::write(&sentinel_path, sentinel_text).unwrap();
+    let sentinel_uri = file_uri(&sentinel_path);
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": sentinel_uri, "type": 1}]}),
+    );
+    loop {
+        let message = client.recv();
+        record(&message, &mut published);
+        if message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == sentinel_uri.as_str()
+            && message["params"]["diagnostics"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        {
+            break;
+        }
+    }
+    client.shutdown();
+
+    let fresh_root = project_dir("publish-stress-fresh");
+    for (index, text) in final_texts.iter().enumerate() {
+        std::fs::write(fresh_root.join(format!("StressFile{index}.java")), text).unwrap();
+    }
+    let mut fresh = Client::start();
+    fresh.initialize(&fresh_root);
+    for index in 0..20 {
+        let fresh_path = fresh_root.join(format!("StressFile{index}.java"));
+        let fresh_uri = file_uri(&fresh_path);
+        let expected = fresh.open(&fresh_uri, &final_texts[index]);
+        let actual = published
+            .get(&uris[index])
+            .cloned()
+            .map(filter_reported_diagnostics)
+            .unwrap_or_else(|| json!([]));
+        assert_eq!(
+            actual, expected,
+            "published diagnostics differ for StressFile{index} with final text:\n{}",
+            final_texts[index]
+        );
+        fresh.close_document(&fresh_uri);
+    }
+    fresh.shutdown();
 }

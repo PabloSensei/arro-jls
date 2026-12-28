@@ -143,7 +143,7 @@ pub fn analyze(
         issues.push(UnresolvedIssue {
             start: site.start,
             end: site.end,
-            message: format!("cannot resolve type '{name}'"),
+            message: format!("cannot find symbol: class {name}"),
             code: "unresolved-type",
             name: name.to_owned(),
         });
@@ -174,7 +174,7 @@ pub fn analyze(
         issues.push(UnresolvedIssue {
             start: call.name_start,
             end: call.paren_end.max(call.name_end),
-            message: format!("cannot find method '{}' in '{base}'", call.name),
+            message: format!("cannot find symbol: method {}", call.name),
             code: "unresolved-method",
             name: call.name.clone(),
         });
@@ -213,7 +213,7 @@ pub fn analyze(
             issues.push(UnresolvedIssue {
                 start: site.start,
                 end: site.end,
-                message: format!("cannot resolve name '{}'", site.name),
+                message: format!("cannot find symbol: variable {}", site.name),
                 code: "unresolved-name",
                 name: site.name.clone(),
             });
@@ -304,7 +304,9 @@ pub fn checked_exception_issues(model: &SemanticModel) -> Vec<UnresolvedIssue> {
             issues.push(UnresolvedIssue {
                 start: site.start,
                 end: site.end.min(site.start.max(site.end)),
-                message: format!("unhandled exception type '{exception}'"),
+                message: format!(
+                    "unreported exception {exception}; must be caught or declared to be thrown"
+                ),
                 code: "checked-exception",
                 name: exception.to_owned(),
             });
@@ -378,7 +380,9 @@ pub fn checked_exception_issues(model: &SemanticModel) -> Vec<UnresolvedIssue> {
                 issues.push(UnresolvedIssue {
                     start: call.name_start,
                     end: call.paren_end.max(call.name_end),
-                    message: format!("unhandled exception type '{exception}'"),
+                    message: format!(
+                        "unreported exception {exception}; must be caught or declared to be thrown"
+                    ),
                     code: "checked-exception",
                     name: exception.to_owned(),
                 });
@@ -437,7 +441,7 @@ pub fn checked_exception_issues(model: &SemanticModel) -> Vec<UnresolvedIssue> {
                         issues.push(UnresolvedIssue {
                             start: signature.name_start,
                             end: signature.name_end,
-                            message: format!("overridden method does not throw '{exception}'"),
+                            message: format!("overridden method does not throw {exception}"),
                             code: "override-throws",
                             name: exception.to_owned(),
                         });

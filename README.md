@@ -50,10 +50,10 @@
 
 ## Why arro-jls
 
-- **No JVM.** One executable of about 4 MB. It reads `.class` files, jars and the JDK image itself, so nothing has to warm up.
-- **Light.** Under 50 MB of memory on a generated project of 100,000 lines, where Eclipse JDT LS takes about 880 MB.
+- **No JVM.** One executable of about 5 MB. It reads `.class` files, jars and the JDK image itself, so nothing has to warm up.
+- **Light.** About 50 MB of memory on a generated project of 100,000 lines, where Eclipse JDT LS takes about 890 MB.
 - **Quick.** Hover, go to definition and completion usually answer within a few milliseconds, and diagnostics follow as you type.
-- **Safe with code you just cloned.** It never runs a build script, a Maven or Gradle wrapper or an annotation processor, starts no other process and never uses the network.
+- **Safe with code you just cloned.** It never runs a build script, a Maven or Gradle wrapper or an annotation processor, starts no other process and never goes online. Only the debugger opens a connection, to the program you debug.
 - **Close to javac.** It infers generics, lambdas and overloads by the rules of the language, and its answers are [checked against javac](#checked-against-javac). A check that cannot be certain stays silent instead of marking correct code as an error.
 
 ## Features
@@ -62,7 +62,7 @@
   <tr>
     <td width="50%" valign="top">
       <h3>Completion and documentation</h3>
-      Members, locals, types, keywords, imports and method stubs to override, also in the middle of an unfinished statement. Types are followed through <code>var</code>, generics, lambdas, method references and long call chains. Hover shows the signature with its Javadoc, signature help picks the matching overload, and inlay hints name the parameters.
+      Members, locals, types, keywords, imports and method stubs to override, also in the middle of an unfinished statement. Types are followed through <code>var</code>, generics, lambdas, method references and long call chains. Hover shows the signature with its Javadoc, signature help picks the matching overload, inlay hints name the parameters, and postfix templates such as <code>list.for</code> and <code>name.var</code> finish a statement.
     </td>
     <td width="50%" valign="top">
       <img src=".github/readme/hover.png" alt="Hover on a repository method shows its signature and Javadoc with parameters and return value">
@@ -74,17 +74,17 @@
     </td>
     <td width="50%" valign="top">
       <h3>Diagnostics with quick fixes</h3>
-      Wrong types and arguments, unresolved names, missing <code>return</code>, unreachable code, variables without a value, unhandled exceptions, incomplete <code>switch</code>, broken overrides and more, with warnings for unused and deprecated code. Quick fixes add an import, create a class, method or field, change a type or signature, add <code>throws</code> or <code>try</code>/<code>catch</code>.
+      Wrong types and arguments, unresolved names, missing <code>return</code>, unreachable code, variables without a value, unhandled exceptions, incomplete <code>switch</code>, broken overrides and more, with warnings for unused and deprecated code. Files that are not open are checked in the background. Quick fixes add an import, create a class, method or field, change a type or signature, add <code>throws</code> or <code>try</code>/<code>catch</code>.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
       <h3>Navigation</h3>
-      Definition, type definition, implementations and references across the project, call and type hierarchies, document and workspace symbols, code lenses with usages and implementations. Definition also opens the JDK and libraries when their source archives are on disk.
+      Definition, type definition, implementations and references across the project, call and type hierarchies, document and workspace symbols, code lenses with usages and implementations. Definition also opens the JDK and libraries: their sources when these are on disk, an outline of the class when not.
     </td>
     <td width="50%" valign="top">
       <h3>Refactoring and generation</h3>
-      Rename across files, including a whole family of overridden methods. Extract variable, constant and method, inline them back, organize imports, format, and generate constructors, getters, setters, <code>equals</code>, <code>hashCode</code> and <code>toString</code>.
+      Rename, move and change signature across files, extract a variable, constant, field, method, parameter or interface, inline variables, constants and methods. Generate constructors, accessors, delegates, <code>equals</code>, <code>hashCode</code> and <code>toString</code>, override methods, organize imports and format with the project's code style.
     </td>
   </tr>
   <tr>
@@ -95,6 +95,16 @@
     <td width="50%" valign="top">
       <h3>Modern Java and Lombok</h3>
       Sources up to Java 25 with records, sealed types and pattern matching. Lombok works without running it: accessors, constructors, builders, <code>@Data</code>, <code>@Value</code>, <code>@With</code>, loggers and <code>val</code> are known to completion, navigation and diagnostics.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Debugger</h3>
+      A debug adapter is built in, also without a JVM of its own: breakpoints with conditions, hit counts and log messages, exceptions, stepping, variables, expressions, returning to an earlier frame and replacing changed classes in the running program. Works with Java 8 to 25.
+    </td>
+    <td width="50%" valign="top">
+      <h3>Fits existing integrations</h3>
+      Answers the <code>java/*</code> requests and debug commands that editors know from Eclipse JDT LS and java-debug, so an existing integration needs few changes.
     </td>
   </tr>
 </table>
@@ -112,24 +122,26 @@ The same code goes through javac and arro-jls, and the answers are compared.
 
 - Every file was checked for errors; types and completion were compared at sampled places in each file.
 - All 15,066 source files of JDK 25 also open without a single error.
+- 265 refactorings on small projects were applied and compiled with javac: no errors, and the programs that run print the same as before.
+- 230 debugger expressions were compared with java-debug: the values agree in all that java-debug can evaluate, except one cast that it returns as empty.
 - From 83 small programs with one mistake each, set aside during development, arro-jls finds the mistake in 76 (92%).
 
 ## Benchmarks
 
 A generated project of 100,000 lines in 1,334 files, the same LSP client for both servers, on a Windows 11 desktop. Times are medians; each value is the slower of two runs for arro-jls and the faster one for Eclipse JDT LS.
 
-| | arro-jls 0.1.0 | Eclipse JDT LS 1.63 |
+| | arro-jls 0.2.0 | Eclipse JDT LS 1.63 |
 |---|---:|---:|
-| Memory after indexing and queries (working set) | **48 MB** | 880 MB |
-| Peak memory | **51 MB** | 885 MB |
-| Hover | **0.08 ms** | 4.1 ms |
-| Go to definition | **0.06 ms** | 3.7 ms |
-| Completion | **0.9 ms** | 18 ms |
-| Find references | **3.1 ms** | 187 ms |
-| Open a file to its diagnostics | **15 ms** | 1,832 ms |
-| Edit to fresh diagnostics | **0.6 ms** | 460 ms |
+| Memory after indexing and queries (working set) | **54 MB** | 890 MB |
+| Peak memory | **54 MB** | 890 MB |
+| Hover | **0.14 ms** | 3.2 ms |
+| Go to definition | **0.10 ms** | 3.6 ms |
+| Completion | **3.4 ms** | 17 ms |
+| Find references | **4.7 ms** | 165 ms |
+| Open a file to its diagnostics | **16 ms** | 1,747 ms |
+| Edit to fresh diagnostics | **0.8 ms** | 460 ms |
 
-The table shows the cost of a request, not equal features: Eclipse JDT LS contains a full Java compiler. The generated files are also simpler than real code. In a large library such as Guava, the slowest completions take 100 to 200 ms and memory grows to about 130 MB.
+The table shows the cost of a request, not equal features: Eclipse JDT LS contains a full Java compiler. The generated files are also simpler than real code. In a large library such as Guava, completion right after an edit takes about 20 ms and memory grows to about 190 MB.
 
 ## Install
 
@@ -180,6 +192,10 @@ name = "java"
 language-servers = ["arro-jls"]
 ```
 
+### Debugging
+
+The server starts a debug session on the command `vscode.java.startDebugSession` (`workspace/executeCommand`) and answers with a local port. A client that speaks the Debug Adapter Protocol connects to it and sends `attach` with the host and the debug port of a program started with `-agentlib:jdwp`. `vscode.java.resolveMainClass` lists the main classes of the project.
+
 ### Configuration
 
 Settings come from `initializationOptions` or `workspace/didChangeConfiguration`. All are on by default.
@@ -204,7 +220,9 @@ Settings come from `initializationOptions` or `workspace/didChangeConfiguration`
 |---|---|
 | Hover, definition, references, symbols, hierarchies | ✅ Works |
 | Completion, signature help, inlay hints, also in unfinished code | ✅ Works |
-| Rename, extract, inline, generate, organize imports | ✅ Works |
+| Rename, move, change signature, extract, inline, generate | ✅ Works |
+| Formatting and organize imports | ✅ Works |
+| Debugger | ✅ Works, attaches to a running program |
 | Diagnostics and quick fixes | ✅ Most errors javac reports, see [the comparison](#checked-against-javac) |
 | Lombok | ✅ The common annotations, built in |
 | Maven and Gradle projects | 🚧 Read without running the build tool |
@@ -215,7 +233,9 @@ Settings come from `initializationOptions` or `workspace/didChangeConfiguration`
 - **Not a compiler.** Some errors are missed, so no errors from arro-jls does not mean that the project compiles. Keep running your build.
 - **Gradle scripts are read as text.** Dependencies computed by build logic or added by plugins are not seen.
 - **Generated code** is seen only when its sources lie in a source folder of the project. Lombok is the exception.
-- **Extract, inline and most quick fixes** change only the open file.
+- **Debugger expressions** cannot contain lambdas or method references. Breakpoints inside lambdas work.
+- **Formatting** follows indentation, margins and import order of the project, not every option of other formatters.
+- **Most quick fixes** change only the open file.
 
 ## Build from source
 
@@ -235,6 +255,9 @@ The binary lands in `target/release`. The code is plain Rust with four direct de
 | `src/types.rs`, `src/typeenv.rs`, `src/typeinfer.rs` | Java types, inference and overload resolution |
 | `src/typeinfer/diagnostics.rs`, `src/definite.rs`, `src/unresolved.rs` | Compiler checks, definite assignment, unresolved names |
 | `src/resilient.rs` | Reading files with syntax errors |
+| `src/refactor/` | Refactorings, generated code and class outlines |
+| `src/formatter.rs`, `src/postfix.rs`, `src/inspections.rs` | Formatting, postfix templates, warnings |
+| `src/debug/` | The debug adapter and the connection to the JVM |
 | `src/lombok.rs` | Members that Lombok would generate |
 | `tests/` | Tests that talk to the server over LSP |
 

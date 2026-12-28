@@ -122,6 +122,7 @@ struct ProjectFiles {
     poms: Vec<PathBuf>,
     gradle_scripts: Vec<PathBuf>,
     catalogs: Vec<PathBuf>,
+    locks: Vec<PathBuf>,
     source_roots: Vec<PathBuf>,
 }
 
@@ -171,6 +172,8 @@ fn collect_project_files(root: &Path) -> ProjectFiles {
                 result.gradle_scripts.push(path);
             } else if name == "libs.versions.toml" {
                 result.catalogs.push(path);
+            } else if name == "dependencies.lock" {
+                result.locks.push(path);
             }
         }
     }
@@ -229,10 +232,8 @@ fn parse_classpath_file(root: &Path, config: &mut ProjectConfig) {
                     config.class_dirs.push(resolved);
                 }
             }
-            "output" => {
-                if resolved.is_dir() && !config.class_dirs.iter().any(|p| p == &resolved) {
-                    config.class_dirs.push(resolved);
-                }
+            "output" if resolved.is_dir() && !config.class_dirs.iter().any(|p| p == &resolved) => {
+                config.class_dirs.push(resolved);
             }
             _ => {}
         }
@@ -983,7 +984,32 @@ fn parse_version_catalog(text: &str) -> HashMap<String, Coordinate> {
     coordinates
 }
 
-fn parse_gradle_dependencies(text: &str, catalog: &HashMap<String, Coordinate>) -> Vec<Coordinate> {
+fn collect_locked_versions(
+    value: &serde_json::Value,
+    locked: &mut HashMap<(String, String), String>,
+) {
+    let Some(object) = value.as_object() else {
+        return;
+    };
+    for (key, child) in object {
+        if let Some((group, artifact)) = key.split_once(':')
+            && !group.is_empty()
+            && !artifact.is_empty()
+            && let Some(version) = child.get("locked").and_then(serde_json::Value::as_str)
+            && !version.is_empty()
+            && !version.contains('$')
+        {
+            locked.insert((group.to_owned(), artifact.to_owned()), version.to_owned());
+        }
+        collect_locked_versions(child, locked);
+    }
+}
+
+fn parse_gradle_dependencies(
+    text: &str,
+    catalog: &HashMap<String, Coordinate>,
+    locked: &HashMap<(String, String), String>,
+) -> Vec<Coordinate> {
     const CONFIGS: &[&str] = &[
         "implementation",
         "api",
@@ -1040,6 +1066,20 @@ fn parse_gradle_dependencies(text: &str, catalog: &HashMap<String, Coordinate>) 
             let parts: Vec<&str> = candidate.split(':').collect();
             if let Some(parsed) = Coordinate::from_parts(&parts) {
                 coordinates.push(parsed);
+            } else if parts.len() == 2 || (parts.len() == 3 && parts[2].is_empty()) {
+                let group = parts[0];
+                let artifact = parts[1];
+                if let Some(version) = locked
+                    .get(&(group.to_owned(), artifact.to_owned()))
+                    .or_else(|| locked.get(&(group.to_owned(), artifact.to_owned())))
+                {
+                    coordinates.push(Coordinate {
+                        group: group.to_owned(),
+                        artifact: artifact.to_owned(),
+                        version: version.clone(),
+                        classifier: None,
+                    });
+                }
             }
         }
     }
@@ -1514,16 +1554,15 @@ fn generators_configured(root: &Path) -> bool {
                     name.as_str(),
                     "pom.xml" | "build.gradle" | "build.gradle.kts"
                 )
+                && let Ok(bytes) = fs::read(entry.path())
             {
-                if let Ok(bytes) = fs::read(entry.path()) {
-                    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(2 * 1024 * 1024)]);
-                    let lower = text.to_ascii_lowercase();
-                    if GENERATOR_MARKERS
-                        .iter()
-                        .any(|marker| lower.contains(marker))
-                    {
-                        return true;
-                    }
+                let text = String::from_utf8_lossy(&bytes[..bytes.len().min(2 * 1024 * 1024)]);
+                let lower = text.to_ascii_lowercase();
+                if GENERATOR_MARKERS
+                    .iter()
+                    .any(|marker| lower.contains(marker))
+                {
+                    return true;
                 }
             }
         }
@@ -1806,10 +1845,26 @@ fn detect_with(
             catalog.extend(parse_version_catalog(&text));
         }
     }
+    let mut locked: HashMap<(String, String), String> = HashMap::new();
+    for lock in &project_files.locks {
+        if let Ok(text) = fs::read_to_string(lock)
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+        {
+            collect_locked_versions(&value, &mut locked);
+        }
+    }
     for script in &project_files.gradle_scripts {
         if let Ok(text) = fs::read_to_string(script) {
-            coordinates.extend(parse_gradle_dependencies(&text, &catalog));
+            coordinates.extend(parse_gradle_dependencies(&text, &catalog, &locked));
         }
+    }
+    for ((group, artifact), version) in &locked {
+        coordinates.push(Coordinate {
+            group: group.clone(),
+            artifact: artifact.clone(),
+            version: version.clone(),
+            classifier: None,
+        });
     }
     let mut seen_coordinates: HashSet<Coordinate> = HashSet::new();
     coordinates.retain(|coordinate| seen_coordinates.insert(coordinate.clone()));

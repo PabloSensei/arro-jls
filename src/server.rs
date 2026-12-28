@@ -16,7 +16,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 
 use serde_json::{Value, json};
 
@@ -32,6 +32,9 @@ use crate::protocol::{error, notification, response};
 use crate::text::{LineIndex, Position, Range};
 use crate::types::TypeId;
 use crate::unresolved;
+
+#[path = "refactor/mod.rs"]
+mod refactor;
 
 const MAX_SCAN_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_COMPLETION_ITEMS: usize = 512;
@@ -49,6 +52,16 @@ const SKIPPED_DIRS: &[&str] = &[
     ".settings",
     "src-super",
 ];
+
+fn declaration_fingerprint(document: &Document) -> Vec<(String, String)> {
+    document
+        .index
+        .symbols
+        .iter()
+        .filter(|symbol| !symbol.kind.is_type() || true)
+        .map(|symbol| (symbol.name.clone(), symbol.detail.clone()))
+        .collect()
+}
 
 fn is_delimiter_cascade_issue(issue: &crate::java::Issue) -> bool {
     issue.message.starts_with("unclosed '")
@@ -265,18 +278,65 @@ struct Target {
 }
 
 #[derive(Clone, Debug)]
+enum ImportLayoutEntry {
+    EmptyLine,
+    Package { name: String, static_import: bool },
+}
+
+#[derive(Clone, Debug)]
+struct ImportSettings {
+    order: Vec<String>,
+    threshold: usize,
+    static_threshold: usize,
+    packages_on_demand: HashSet<String>,
+    layout: Vec<ImportLayoutEntry>,
+}
+
+impl Default for ImportSettings {
+    fn default() -> Self {
+        Self {
+            order: Vec::new(),
+            threshold: 99,
+            static_threshold: 99,
+            packages_on_demand: HashSet::new(),
+            layout: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct ServerSettings {
+    background_diagnostics: bool,
     code_lens: bool,
     inlay_hints: bool,
     unresolved_diagnostics: bool,
+    code_vision_usages: bool,
+    code_vision_implementations: bool,
+    inlay_parameter_names: String,
+    inlay_types: bool,
+    completion_postfix: bool,
+    filtered_types: Vec<String>,
+    completion_import_order: Vec<String>,
+    inspections: HashMap<String, String>,
+    imports: ImportSettings,
 }
 
 impl Default for ServerSettings {
     fn default() -> Self {
         Self {
+            background_diagnostics: true,
             code_lens: true,
             inlay_hints: true,
             unresolved_diagnostics: true,
+            code_vision_usages: true,
+            code_vision_implementations: true,
+            inlay_parameter_names: "all".to_owned(),
+            inlay_types: true,
+            completion_postfix: true,
+            filtered_types: Vec::new(),
+            completion_import_order: Vec::new(),
+            inspections: HashMap::new(),
+            imports: ImportSettings::default(),
         }
     }
 }
@@ -302,9 +362,55 @@ fn config_bool(settings: &Value, names: &[&str]) -> Option<bool> {
     None
 }
 
+fn config_value<'a>(settings: &'a Value, names: &[&str]) -> Option<&'a Value> {
+    for prefix in ["", "java", "arro", "arroJls"] {
+        for name in names {
+            let path = name.replace('.', "/");
+            let pointer = if prefix.is_empty() {
+                format!("/{path}")
+            } else {
+                format!("/{prefix}/{path}")
+            };
+            if let Some(value) = settings.pointer(&pointer)
+                && !value.is_null()
+            {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn config_string(settings: &Value, names: &[&str]) -> Option<String> {
+    config_value(settings, names)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn config_usize(settings: &Value, names: &[&str]) -> Option<usize> {
+    let value = config_value(settings, names)?;
+    value
+        .as_u64()
+        .map(|number| number as usize)
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+}
+
+fn config_string_list(settings: &Value, names: &[&str]) -> Option<Vec<String>> {
+    let value = config_value(settings, names)?;
+    value.as_array().map(|items| {
+        items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect()
+    })
+}
+
 impl ServerSettings {
     fn from_value(settings: &Value) -> Self {
         let mut result = Self::default();
+        if let Some(value) = config_bool(settings, &["backgroundDiagnostics"]) {
+            result.background_diagnostics = value;
+        }
         if let Some(value) = config_bool(settings, &["codeLens", "codeLensEnabled"]) {
             result.code_lens = value;
         }
@@ -317,8 +423,198 @@ impl ServerSettings {
         ) {
             result.unresolved_diagnostics = value;
         }
+        if let Some(value) = config_bool(
+            settings,
+            &["codeVision.usages", "codeVision.usages.enabled"],
+        ) {
+            result.code_vision_usages = value;
+        }
+        if let Some(value) = config_bool(
+            settings,
+            &[
+                "codeVision.implementations",
+                "codeVision.implementations.enabled",
+            ],
+        ) {
+            result.code_vision_implementations = value;
+        }
+        if let Some(value) = config_bool(
+            settings,
+            &[
+                "inlayHintsSettings.types",
+                "inlayHints.variableTypes.enabled",
+            ],
+        ) {
+            result.inlay_types = value;
+        }
+        if let Some(value) = config_string(
+            settings,
+            &[
+                "inlayHintsSettings.parameters",
+                "inlayHints.parameterNames.enabled",
+            ],
+        ) {
+            result.inlay_parameter_names = match value.to_ascii_lowercase().as_str() {
+                "none" | "false" => "none".to_owned(),
+                "literals" => "literals".to_owned(),
+                "all" | "true" => "all".to_owned(),
+                _ => result.inlay_parameter_names,
+            };
+        }
+        if let Some(value) = config_bool(
+            settings,
+            &[
+                "java.completion.postfix.enabled",
+                "completion.postfix.enabled",
+                "completionPostfix",
+            ],
+        ) {
+            result.completion_postfix = value;
+        }
+        if let Some(values) = config_string_list(
+            settings,
+            &[
+                "java.completion.filteredTypes",
+                "completion.filteredTypes",
+                "filteredTypes",
+            ],
+        ) {
+            result.filtered_types = values;
+        }
+        if let Some(values) = config_string_list(
+            settings,
+            &[
+                "java.completion.importOrder",
+                "completion.importOrder",
+                "importOrder",
+            ],
+        ) {
+            result.completion_import_order = values.clone();
+            if result.imports.order.is_empty() {
+                result.imports.order = values;
+            }
+        }
+        if let Some(value) = config_value(settings, &["inspections", "java.inspections"])
+            && let Some(map) = value.as_object()
+        {
+            for (key, value) in map {
+                if let Some(text) = value.as_str() {
+                    result.inspections.insert(key.clone(), text.to_owned());
+                } else if let Some(enabled) = value.as_bool() {
+                    result.inspections.insert(
+                        key.clone(),
+                        if enabled { "warning" } else { "ignore" }.to_owned(),
+                    );
+                } else if let Some(enabled) = value.get("enabled").and_then(Value::as_bool) {
+                    result.inspections.insert(
+                        key.clone(),
+                        if enabled { "warning" } else { "ignore" }.to_owned(),
+                    );
+                }
+            }
+        }
+        if let Some(value) = config_usize(
+            settings,
+            &[
+                "importOnDemandThreshold",
+                "java.importOnDemandThreshold",
+                "imports.threshold",
+            ],
+        ) {
+            result.imports.threshold = value.max(1);
+        }
+        if let Some(value) = config_usize(
+            settings,
+            &[
+                "staticImportOnDemandThreshold",
+                "java.staticImportOnDemandThreshold",
+                "imports.staticThreshold",
+            ],
+        ) {
+            result.imports.static_threshold = value.max(1);
+        }
+        if let Some(values) = config_string_list(
+            settings,
+            &[
+                "packagesToUseImportOnDemand",
+                "java.packagesToUseImportOnDemand",
+                "imports.packagesOnDemand",
+            ],
+        ) {
+            result.imports.packages_on_demand = values.into_iter().collect();
+        }
+        if let Some(layout) = config_value(
+            settings,
+            &["importLayout", "java.importLayout", "imports.layout"],
+        )
+        .and_then(Value::as_array)
+        {
+            for entry in layout {
+                if entry.get("emptyLine").is_some() {
+                    result.imports.layout.push(ImportLayoutEntry::EmptyLine);
+                } else if let Some(name) = entry.get("name").and_then(Value::as_str) {
+                    result.imports.layout.push(ImportLayoutEntry::Package {
+                        name: name.to_owned(),
+                        static_import: entry
+                            .get("static")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    });
+                }
+            }
+        }
         result
     }
+
+    /// Severity of a diagnostic by the JDT compiler problem suffix (`unusedImport`),
+    /// from the `.prefs`-style choices as plain `"inspections"` settings.
+    fn inspection_severity(&self, suffix: &str, default: u64) -> Option<u64> {
+        let full = format!("org.eclipse.jdt.core.compiler.problem.{suffix}");
+        let value = self
+            .inspections
+            .get(&full)
+            .or_else(|| self.inspections.get(suffix))?;
+        match value.trim().to_ascii_lowercase().as_str() {
+            "ignore" | "off" | "false" | "disabled" => None,
+            "error" | "true" => Some(1),
+            "warning" => Some(2),
+            "info" | "information" => Some(3),
+            _ => Some(default),
+        }
+    }
+
+    fn import_group_rank(&self, package: &str) -> usize {
+        for (index, group) in self.imports.order.iter().enumerate() {
+            if !group.is_empty() && (package == group || package.starts_with(&format!("{group}.")))
+            {
+                return index;
+            }
+        }
+        self.imports.order.len()
+    }
+
+    fn type_is_filtered(&self, package: &str, name: &str) -> bool {
+        let fqn = if package.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{package}.{name}")
+        };
+        self.filtered_types.iter().any(|pattern| {
+            if let Some(prefix) = pattern.strip_suffix(".*") {
+                fqn == prefix || fqn.starts_with(&format!("{prefix}."))
+            } else {
+                fqn == *pattern
+            }
+        })
+    }
+}
+
+/// Events delivered to the main loop over one blocking channel.
+pub(crate) enum Event {
+    Client(Result<Value, String>),
+    InputClosed,
+    ScanReady,
+    Background(crate::background::Result),
 }
 
 pub struct Server {
@@ -326,6 +622,7 @@ pub struct Server {
     root: Option<PathBuf>,
     files: Option<Vec<WorkspaceFile>>,
     scan_receiver: Option<Receiver<Vec<WorkspaceFile>>>,
+    scanned_files: Option<Vec<WorkspaceFile>>,
     hierarchical_symbols: bool,
     shutdown: bool,
     debug: bool,
@@ -336,18 +633,35 @@ pub struct Server {
     watch_registration: bool,
     watch_registered: bool,
     settings: ServerSettings,
+    format_options: formatter::FormatOptions,
+    events: Sender<Event>,
+    background: crate::background::Background,
+    background_generation: u64,
+    background_published: HashSet<String>,
+    background_pending_empty: Vec<String>,
     /// Open documents were diagnosed before the workspace scan landed; full
     /// unresolved checks have to be published once the index is ready.
     diagnostics_stale: bool,
+    /// Newest document version accepted for publication per open document.
+    publication: crate::publication::PublicationJournal,
+    /// Newest background request revision per URI; older worker results are
+    /// discarded even when the file was reopened or closed in between.
+    background_revisions: HashMap<String, u64>,
+    next_background_revision: u64,
+    /// Workspace paths changed on disk while the initial scan was running.
+    dirty_disk_paths: HashSet<PathBuf>,
+    /// The debugger commands and sessions.
+    debugger: crate::debug::DebugManager,
 }
 
 impl Server {
-    pub fn new() -> Self {
+    pub fn new(events: Sender<Event>) -> Self {
         Self {
             open: HashMap::new(),
             root: None,
             files: None,
             scan_receiver: None,
+            scanned_files: None,
             hierarchical_symbols: true,
             shutdown: false,
             debug: std::env::var_os("ARRO_JLS_DEBUG").is_some(),
@@ -358,7 +672,18 @@ impl Server {
             watch_registration: false,
             watch_registered: false,
             settings: ServerSettings::default(),
+            format_options: formatter::FormatOptions::default(),
+            background: crate::background::Background::new(events.clone()),
+            events,
+            background_generation: 0,
+            background_published: HashSet::new(),
+            background_pending_empty: Vec::new(),
             diagnostics_stale: false,
+            publication: crate::publication::PublicationJournal::new(),
+            background_revisions: HashMap::new(),
+            next_background_revision: 0,
+            dirty_disk_paths: HashSet::new(),
+            debugger: crate::debug::DebugManager::new(),
         }
     }
 
@@ -419,14 +744,52 @@ impl Server {
                 "callHierarchy/incomingCalls" => Some(self.call_hierarchy_incoming(&params)),
                 "callHierarchy/outgoingCalls" => Some(self.call_hierarchy_outgoing(&params)),
                 "workspace/symbol" => Some(self.workspace_symbol(&params)),
-                "workspace/executeCommand" => Some(Value::Null),
+                "workspace/executeCommand" if crate::debug::owns_command(&params) => {
+                    match self.debugger.execute(&params) {
+                        Ok(result) => {
+                            self.flush_pending_diagnostics(send);
+                            send(response(id, result));
+                            return true;
+                        }
+                        Err((code, message)) => {
+                            send(error(id, code, message.as_str()));
+                            return true;
+                        }
+                    }
+                }
+                "workspace/executeCommand" => {
+                    match refactor::execute_command(self, &params, send) {
+                        Ok(result) => Some(result),
+                        Err(message) => {
+                            send(error(id, -32602, &message));
+                            return true;
+                        }
+                    }
+                }
+                "completionItem/resolve" => Some(refactor::complete_resolve(self, &params)),
+                "textDocument/rangeFormatting" => Some(refactor::range_formatting(self, &params)),
+                "textDocument/onTypeFormatting" => {
+                    Some(refactor::on_type_formatting(self, &params))
+                }
+                "textDocument/willRenameFiles" | "workspace/willRenameFiles" => {
+                    Some(refactor::will_rename_files(self, &params))
+                }
+                _ if method.starts_with("java/") => {
+                    match refactor::handle_request(self, method, &params, send) {
+                        Ok(result) => Some(result),
+                        Err((code, message)) => {
+                            send(error(id, code, &message));
+                            return true;
+                        }
+                    }
+                }
                 _ => {
                     send(error(id, -32601, "method not found"));
                     return true;
                 }
             };
-            send(response(id, result.unwrap_or(Value::Null)));
             self.flush_pending_diagnostics(send);
+            send(response(id, result.unwrap_or(Value::Null)));
             return true;
         }
         match method {
@@ -434,7 +797,7 @@ impl Server {
             "textDocument/didOpen" => self.did_open(&params, send),
             "textDocument/didChange" => self.did_change(&params, send),
             "textDocument/didClose" => self.did_close(&params, send),
-            "textDocument/didSave" => {}
+            "textDocument/didSave" => self.did_save(&params),
             "workspace/didChangeWatchedFiles" => self.did_change_watched_files(&params),
             "workspace/didChangeConfiguration" => self.did_change_configuration(&params, send),
             "$/cancelRequest" => {}
@@ -452,13 +815,70 @@ impl Server {
             return;
         }
         self.diagnostics_stale = false;
-        let uris: Vec<String> = self.open.keys().cloned().collect();
-        let unresolved_enabled = self.settings.unresolved_diagnostics;
-        for uri in uris {
-            if let Some(document) = self.open.get(&uri) {
-                publish_document_diagnostics(&uri, document, true, unresolved_enabled, send);
-            }
+        self.publish_open_diagnostics(true, send);
+    }
+
+    fn publish_open_document(
+        &mut self,
+        uri: &str,
+        workspace_known: bool,
+        send: &mut dyn FnMut(Value),
+    ) {
+        let version = match self.open.get(uri) {
+            Some(document) => document.version,
+            None => return,
+        };
+        let Some(document) = self.open.get(uri) else {
+            return;
+        };
+        let mut params = document_diagnostics_params(
+            uri,
+            document,
+            workspace_known,
+            self.settings.unresolved_diagnostics,
+            &self.settings.inspections,
+        );
+        if version.is_none() {
+            params["version"] = Value::Null;
         }
+        if !self.publication.admit(uri, version) {
+            return;
+        }
+        send(notification("textDocument/publishDiagnostics", params));
+    }
+
+    fn publish_open_diagnostics(&mut self, workspace_known: bool, send: &mut dyn FnMut(Value)) {
+        let uris: Vec<String> = self.open.keys().cloned().collect();
+        for uri in uris {
+            self.publish_open_document(&uri, workspace_known, send);
+        }
+    }
+
+    fn next_background_revision(&mut self, uri: &str) -> u64 {
+        self.next_background_revision = self.next_background_revision.wrapping_add(1);
+        let revision = self.next_background_revision;
+        self.background_revisions.insert(uri.to_owned(), revision);
+        revision
+    }
+
+    fn submit_background_files(&mut self, files: Vec<(String, PathBuf)>) {
+        if files.is_empty() {
+            return;
+        }
+        let generation = self.background_generation;
+        let files: Vec<(String, PathBuf, u64)> = files
+            .into_iter()
+            .map(|(uri, path)| {
+                let revision = self.next_background_revision(&uri);
+                (uri, path, revision)
+            })
+            .collect();
+        self.background.submit_files(
+            generation,
+            files,
+            self.settings.unresolved_diagnostics,
+            self.settings.inspections.clone(),
+        );
     }
 
     fn initialized(&mut self, send: &mut dyn FnMut(Value)) {
@@ -493,20 +913,17 @@ impl Server {
     fn did_change_configuration(&mut self, params: &Value, send: &mut dyn FnMut(Value)) {
         let settings = params.get("settings").unwrap_or(&Value::Null);
         self.settings = ServerSettings::from_value(settings);
-        let uris: Vec<String> = self.open.keys().cloned().collect();
-        let workspace_known = self.files.is_some();
-        let unresolved_enabled = self.settings.unresolved_diagnostics;
-        for uri in uris {
-            if let Some(document) = self.open.get(&uri) {
-                publish_document_diagnostics(
-                    &uri,
-                    document,
-                    workspace_known,
-                    unresolved_enabled,
-                    send,
-                );
-            }
+        self.format_options = self
+            .root
+            .as_ref()
+            .map(|root| formatter::read_project_options(root))
+            .unwrap_or_default();
+        apply_format_settings(&mut self.format_options, settings);
+        if self.files.is_some() {
+            self.start_background_full_diagnostics();
         }
+        let workspace_known = self.files.is_some();
+        self.publish_open_diagnostics(workspace_known, send);
     }
 
     fn initialize(&mut self, params: &Value) -> Value {
@@ -541,8 +958,19 @@ impl Server {
                     .and_then(uri_to_path)
             });
         self.root = root;
+        self.debugger.set_root(self.root.clone());
         self.files = None;
+        self.scanned_files = None;
         self.scan_receiver = None;
+        self.format_options = self
+            .root
+            .as_ref()
+            .map(|root| formatter::read_project_options(root))
+            .unwrap_or_default();
+        apply_format_settings(
+            &mut self.format_options,
+            params.get("initializationOptions").unwrap_or(&Value::Null),
+        );
         crate::semantic::clear();
         if let Some(root) = &self.root {
             crate::lombok::configure(root);
@@ -568,7 +996,7 @@ impl Server {
                 "workspaceSymbolProvider": true,
                 "completionProvider": {
                     "triggerCharacters": [".", "@"],
-                    "resolveProvider": false
+                    "resolveProvider": true
                 },
                 "signatureHelpProvider": {
                     "triggerCharacters": ["(", ","]
@@ -576,8 +1004,15 @@ impl Server {
                 "codeActionProvider": {
                     "codeActionKinds": [
                         "quickfix",
+                        "refactor",
                         "refactor.extract",
+                        "refactor.extract.variable",
+                        "refactor.extract.constant",
+                        "refactor.extract.field",
+                        "refactor.extract.function",
+                        "refactor.extract.interface",
                         "refactor.inline",
+                        "refactor.change.signature",
                         "source.organizeImports",
                         "source.generate"
                     ]
@@ -587,6 +1022,12 @@ impl Server {
                 "codeLensProvider": {"resolveProvider": false},
                 "documentHighlightProvider": true,
                 "documentFormattingProvider": true,
+                "documentRangeFormattingProvider": true,
+                "documentOnTypeFormattingProvider": {
+                    "firstTriggerCharacter": "}",
+                    "moreTriggerCharacter": [";", "
+        "]
+                },
                 "foldingRangeProvider": true,
                 "selectionRangeProvider": true,
                 "typeHierarchyProvider": true,
@@ -606,10 +1047,18 @@ impl Server {
                     "range": true
                 },
                 "callHierarchyProvider": true,
+                "executeCommandProvider": {
+                    "commands": refactor::advertised_commands()
+                },
                 "workspace": {
                     "workspaceEdit": {
                         "documentChanges": true,
-                        "resourceOperations": ["create"]
+                        "resourceOperations": ["create", "rename", "delete"]
+                    },
+                    "fileOperations": {
+                        "willRename": {"filters": [
+                            {"pattern": {"glob": "**/*.java"}}
+                        ]}
                     }
                 }
             },
@@ -635,9 +1084,12 @@ impl Server {
             .and_then(Value::as_i64);
         let workspace_known = self.files.is_some();
         let document = Document::new(uri, text, version, workspace_known);
-        let unresolved_enabled = self.settings.unresolved_diagnostics;
-        publish_document_diagnostics(uri, &document, workspace_known, unresolved_enabled, send);
         self.open.insert(uri.to_owned(), document);
+        self.publication.opened(uri);
+        // Opening invalidates a background check that may already be reading
+        // the file, even if the document is closed again before it finishes.
+        self.next_background_revision(uri);
+        self.publish_open_document(uri, workspace_known, send);
         self.update_cached_document(uri);
     }
 
@@ -665,6 +1117,7 @@ impl Server {
                     .collect()
             })
             .unwrap_or_default();
+        let fingerprint_before = self.open.get(uri).map(declaration_fingerprint);
         let Some(document) = self.open.get_mut(uri) else {
             return;
         };
@@ -685,9 +1138,74 @@ impl Server {
             document.version = version;
         }
         // Only the changed document is re-parsed; the workspace cache is updated per file.
-        let unresolved_enabled = self.settings.unresolved_diagnostics;
-        publish_document_diagnostics(uri, document, workspace_known, unresolved_enabled, send);
+        self.publish_open_document(uri, workspace_known, send);
+        let fingerprint_after = self.open.get(uri).map(declaration_fingerprint);
         self.update_cached_document(uri);
+        if fingerprint_before != fingerprint_after {
+            // A changed declaration (signature, field, type) invalidates the
+            // diagnostics of other open documents that use it.
+            let others: Vec<String> = self
+                .open
+                .keys()
+                .filter(|other| other.as_str() != uri)
+                .cloned()
+                .collect();
+            for other in &others {
+                if let Some(document) = self.open.get_mut(other) {
+                    document.reparse_model();
+                }
+            }
+            for other in others {
+                self.publish_open_document(&other, workspace_known, send);
+            }
+            self.schedule_affected_files(&changed_type_names);
+        }
+    }
+
+    fn did_save(&mut self, params: &Value) {
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+            return;
+        };
+        let path = self
+            .open
+            .get(uri)
+            .and_then(|document| document.path.clone())
+            .or_else(|| uri_to_path(uri));
+        let Some(path) = path else {
+            return;
+        };
+        if self.files.is_none() {
+            self.dirty_disk_paths.insert(path);
+            return;
+        }
+        if let Some(document) = self.open.get(uri)
+            && let Some(model) = document.model.as_ref()
+        {
+            let names: HashSet<String> = model
+                .types
+                .iter()
+                .map(|ty| ty.name.rsplit('.').next().unwrap_or(&ty.name).to_owned())
+                .collect();
+            self.schedule_affected_files(&names);
+        }
+        if !self.open.contains_key(uri) {
+            if let Some(file) = scan_single_file(&path) {
+                let registration_uri = file.uri.clone();
+                let semantics = file.semantics.clone();
+                if let Some(files) = self.files.as_mut() {
+                    upsert_workspace_file(files, file);
+                }
+                match semantics {
+                    Some(model) => crate::semantic::register_file(&registration_uri, model),
+                    None => crate::semantic::unregister_file(&registration_uri),
+                }
+            }
+            if self.settings.background_diagnostics {
+                self.submit_background_files(vec![(uri.to_owned(), path)]);
+            }
+        } else {
+            self.update_cached_document(uri);
+        }
     }
 
     fn did_close(&mut self, params: &Value, send: &mut dyn FnMut(Value)) {
@@ -697,6 +1215,13 @@ impl Server {
         let Some(document) = self.open.remove(uri) else {
             return;
         };
+        self.publication.closed(uri);
+        self.next_background_revision(uri);
+        if self.files.is_none()
+            && let Some(path) = &document.path
+        {
+            self.dirty_disk_paths.insert(path.clone());
+        }
         self.code_lens_cache.clear();
         if document.dirty {
             let changed_type_names: HashSet<String> = document
@@ -749,6 +1274,9 @@ impl Server {
                     None => crate::semantic::unregister_file(uri),
                 }
             }
+            if self.files.is_some() && self.settings.background_diagnostics {
+                self.submit_background_files(vec![(uri.to_owned(), path)]);
+            }
         }
     }
 
@@ -757,11 +1285,13 @@ impl Server {
         self.member_completion_cache.clear();
         let Some(changes) = params.get("changes").and_then(Value::as_array) else {
             self.files = None;
+            self.scanned_files = None;
             crate::semantic::clear();
             return;
         };
         if changes.is_empty() {
             self.files = None;
+            self.scanned_files = None;
             crate::semantic::clear();
             self.start_background_scan();
             return;
@@ -773,6 +1303,7 @@ impl Server {
             .any(|path| is_project_metadata_path(&path))
         {
             self.files = None;
+            self.scanned_files = None;
             crate::semantic::clear();
             if let Some(root) = &self.root {
                 let project = crate::project::detect(root);
@@ -787,8 +1318,18 @@ impl Server {
             .filter_map(|document| document.path.clone())
             .collect();
         if self.files.is_none() {
+            for change in changes {
+                if let Some(path) = change
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .and_then(uri_to_path)
+                {
+                    self.dirty_disk_paths.insert(path);
+                }
+            }
             return;
         }
+        let mut changed_files: Vec<(String, PathBuf)> = Vec::new();
         for change in changes {
             let Some(uri) = change.get("uri").and_then(Value::as_str) else {
                 continue;
@@ -812,6 +1353,9 @@ impl Server {
                     files.remove(index);
                 }
                 crate::semantic::unregister_file(old_uri.as_deref().unwrap_or(uri));
+                let removed_uri = old_uri.unwrap_or_else(|| uri.to_owned());
+                self.next_background_revision(&removed_uri);
+                self.background_pending_empty.push(removed_uri);
                 continue;
             }
             match scan_single_file(&path) {
@@ -841,6 +1385,10 @@ impl Server {
                     crate::semantic::unregister_file(old_uri.as_deref().unwrap_or(uri));
                 }
             }
+            changed_files.push((uri.to_owned(), path));
+        }
+        if self.settings.background_diagnostics {
+            self.submit_background_files(changed_files);
         }
     }
 
@@ -852,6 +1400,19 @@ impl Server {
             return;
         };
         if document.path.is_none() {
+            return;
+        }
+        let already_scanned = self
+            .files
+            .as_ref()
+            .is_some_and(|files| files.iter().any(|file| file.uri == uri));
+        if already_scanned
+            && !document.dirty
+            && let Some(path) = &document.path
+            && fs::read_to_string(path).ok().as_deref() == Some(document.text.as_str())
+        {
+            // The scanned model already describes this unchanged file; replacing
+            // it would make concurrent readers observe two equivalent models.
             return;
         }
         let workspace_file = workspace_file_from_document(uri, document);
@@ -1738,30 +2299,43 @@ impl Server {
         let Some((uri, offset)) = self.positioned(params) else {
             return Value::Null;
         };
+        let module_context = self.open.get(&uri).is_some_and(|document| {
+            let text = &document.text;
+            let line_start = text[..offset.min(text.len())]
+                .rfind('\n')
+                .map_or(0, |i| i + 1);
+            let prefix = text[line_start..offset.min(text.len())].trim_start();
+            prefix.starts_with("import module")
+                || prefix.starts_with("requires")
+                || prefix.starts_with("exports")
+                || prefix.starts_with("opens")
+        });
+        if module_context {
+            let _ = self.workspace_files();
+            if let Some(document) = self.open.get(&uri)
+                && let Some(result) =
+                    module_definition_for(document, offset, self.files.as_deref().unwrap_or(&[]))
+            {
+                return result;
+            }
+        }
         let Some((target, _)) = self.resolve_target(&uri, offset) else {
             return Value::Null;
         };
         if target.is_builtin {
             let fqn = target_fqn(&target);
-            if let Some((source_path, range)) =
-                external_source_definition(&fqn, &target.name, target.kind)
-            {
-                return json!([{
-                    "uri": path_to_uri(&source_path),
-                    "range": range
-                }]);
+            let jdt = refactor::relative_uri(&fqn);
+            let content = refactor::class_contents_text(self, &jdt);
+            if content.is_empty() {
+                return Value::Null;
             }
-            if let Some(path) = crate::builtins::type_archive_path(&fqn) {
-                let uri = path_to_uri(&path);
-                return json!([{
-                    "uri": uri,
-                    "range": {
-                        "start": {"line": 0, "character": 0},
-                        "end": {"line": 0, "character": 0}
-                    }
-                }]);
-            }
-            return Value::Null;
+            let (start, end) = find_source_declaration(&content, &target.name, target.kind);
+            let lines = LineIndex::new(&content);
+            let range = lines.range(&content, start, end);
+            return json!([{
+                "uri": jdt,
+                "range": range
+            }]);
         }
         json!([{
             "uri": target.uri,
@@ -2151,6 +2725,7 @@ impl Server {
             return Value::Null;
         }
         let target = self.resolve_target(&uri, offset).map(|(target, _)| target);
+        let target_for_file = target.clone();
         let Some((_, mut locations)) = self.find_occurrences(&uri, offset, true) else {
             return Value::Null;
         };
@@ -2182,6 +2757,29 @@ impl Server {
                 "range": location.range,
                 "newText": new_name
             }));
+        }
+        if let Some(target) = target_for_file
+            && target.kind.is_type()
+            && !target.is_builtin
+            && target.name != new_name
+            && let Some(path) = &target.path
+            && path.file_stem().and_then(|stem| stem.to_str()) == Some(target.name.as_str())
+        {
+            let new_path = path.with_file_name(format!("{new_name}.java"));
+            let new_uri = path_to_uri(&new_path);
+            let mut operations = Vec::new();
+            for (document_uri, edits) in changes {
+                operations.push(json!({
+                    "textDocument": {"uri": document_uri, "version": Value::Null},
+                    "edits": edits
+                }));
+            }
+            operations.push(json!({
+                "kind": "rename",
+                "oldUri": path_to_uri(path),
+                "newUri": new_uri
+            }));
+            return json!({"documentChanges": operations});
         }
         json!({"changes": changes})
     }
@@ -2450,11 +3048,8 @@ impl Server {
     }
 
     fn workspace_symbol(&mut self, params: &Value) -> Value {
-        let query = params
-            .get("query")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_lowercase();
+        let raw_query = params.get("query").and_then(Value::as_str).unwrap_or("");
+        let query = raw_query.to_lowercase();
         let mut result = Vec::new();
         let files = self.workspace_files();
         for file in files {
@@ -2472,6 +3067,32 @@ impl Server {
                 }
             }
         }
+        if raw_query
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_uppercase())
+        {
+            let limit = MAX_COMPLETION_ITEMS.saturating_sub(result.len());
+            for (fqn, kind) in crate::builtins::search_external_symbols(raw_query, limit) {
+                let (package, name) = fqn.rsplit_once('.').unwrap_or(("", fqn.as_str()));
+                let uri = self::refactor::jdt_uri_for_fqn(&fqn);
+                result.push(json!({
+                    "name": name,
+                    "kind": kind.lsp(),
+                    "location": {
+                        "uri": uri,
+                        "range": {
+                            "start": {"line": 0, "character": 0},
+                            "end": {"line": 0, "character": 0}
+                        }
+                    },
+                    "containerName": package
+                }));
+                if result.len() >= MAX_COMPLETION_ITEMS {
+                    break;
+                }
+            }
+        }
         Value::Array(result)
     }
 
@@ -2480,6 +3101,12 @@ impl Server {
             return json!({"isIncomplete": false, "items": []});
         };
         let _ = self.workspace_files();
+        if let Some(document) = self.open.get(&uri)
+            && let Some(result) =
+                module_completion_for(&document.text, offset, self.files.as_deref().unwrap_or(&[]))
+        {
+            return result;
+        }
         if let Some((is_static, typed)) = self
             .open
             .get(&uri)
@@ -2540,13 +3167,32 @@ impl Server {
             (prefix, receiver, receiver_qualifier)
         };
         if let Some(receiver) = receiver {
-            let result = self.member_completion(
+            let mut result = self.member_completion(
                 &uri,
                 offset,
                 &receiver,
                 &prefix,
                 receiver_qualifier.as_deref(),
             );
+            if self.settings.completion_postfix
+                && let Some(document) = self.open.get(&uri)
+            {
+                let postfix = crate::postfix::completion_items(
+                    &document.text,
+                    document.model.as_ref(),
+                    &document.index,
+                    offset,
+                    &prefix,
+                );
+                if !postfix.is_empty()
+                    && let Some(array) = result.get_mut("items").and_then(Value::as_array_mut)
+                {
+                    array.extend(postfix);
+                    if let Some(object) = result.as_object_mut() {
+                        object.insert("isIncomplete".to_owned(), Value::Bool(false));
+                    }
+                }
+            }
             return result;
         }
         let (local_symbols, local_vars, static_members, override_items) = {
@@ -2644,19 +3290,28 @@ impl Server {
                 break;
             }
         }
-        let workspace_types: Vec<(String, SymbolKind, String)> = {
+        let workspace_types: Vec<(String, SymbolKind, String, String, String)> = {
             let files = self.workspace_files();
             let mut types = Vec::new();
             for file in files {
                 for symbol in &file.symbols {
                     if symbol.kind.is_type() {
-                        types.push((symbol.name.clone(), symbol.kind, symbol.detail.clone()));
+                        types.push((
+                            symbol.name.clone(),
+                            symbol.kind,
+                            symbol.detail.clone(),
+                            file.package.clone(),
+                            workspace_type_fqn(file, symbol),
+                        ));
                     }
                 }
             }
             types
         };
-        for (name, kind, detail) in &workspace_types {
+        for (name, kind, detail, package, fqn) in &workspace_types {
+            if self.settings.type_is_filtered(package, name) {
+                continue;
+            }
             if !push_completion_item(
                 &mut items,
                 &mut seen,
@@ -2664,12 +3319,22 @@ impl Server {
                 name,
                 completion_kind(*kind),
                 detail,
-                "2",
+                &format!("2{:02}", self.settings.import_group_rank(package)),
             ) {
                 break;
             }
+            if let Some(document) = self.open.get(&uri)
+                && let Some(edit) = import_additional_edit(document, fqn, name)
+                && let Some(item) = items.last_mut()
+            {
+                item["additionalTextEdits"] = json!([edit]);
+            }
         }
         for ty in builtins().types() {
+            if self.settings.type_is_filtered(&ty.package, &ty.name) {
+                continue;
+            }
+            let rank = self.settings.import_group_rank(&ty.package);
             if !push_completion_item(
                 &mut items,
                 &mut seen,
@@ -2677,9 +3342,20 @@ impl Server {
                 &ty.name,
                 completion_kind(ty.kind),
                 &ty.detail,
-                "3",
+                &format!("3{:02}", rank),
             ) {
                 break;
+            }
+            if ty.package != "java.lang"
+                && !ty.package.is_empty()
+                && let Some(document) = self.open.get(&uri)
+            {
+                let fqn = format!("{}.{}", ty.package, ty.name);
+                if let Some(edit) = import_additional_edit(document, &fqn, &ty.name)
+                    && let Some(item) = items.last_mut()
+                {
+                    item["additionalTextEdits"] = json!([edit]);
+                }
             }
         }
         json!({"isIncomplete": false, "items": items})
@@ -3053,6 +3729,11 @@ impl Server {
                 Vec::new()
             };
         let workspace_known = self.files.is_some();
+        let extra_actions = if allowed("refactor") {
+            refactor::code_action_extras(self, uri, params)
+        } else {
+            Vec::new()
+        };
         let Some(document) = self.open.get(uri) else {
             return Value::Array(Vec::new());
         };
@@ -3062,7 +3743,7 @@ impl Server {
         };
 
         if allowed("source.organizeImports")
-            && let Some((range, new_text)) = organize_imports_edit(document)
+            && let Some((range, new_text)) = organize_imports_edit(document, &self.settings.imports)
         {
             actions.push(json!({
                 "title": "Organize imports",
@@ -3844,6 +4525,7 @@ impl Server {
                 }
             }
         }
+        actions.extend(extra_actions);
         let mut seen_actions = HashSet::new();
         let mut actions: Vec<Value> = actions
             .into_iter()
@@ -3931,8 +4613,12 @@ impl Server {
         let mut lenses = Vec::new();
         {
             let files = self.files.as_deref().unwrap_or(&[]);
+            let implementations = self.settings.code_vision_implementations;
             let mut descendants_cache: HashMap<String, HashSet<String>> = HashMap::new();
             for (range, name, kind, detail, owner, _) in &candidates {
+                if !implementations {
+                    break;
+                }
                 if kind.is_type() {
                     let descendants = descendants_cache
                         .entry(name.clone())
@@ -4003,7 +4689,11 @@ impl Server {
             }
         }
         let mut reference_source_cache: HashMap<PathBuf, CachedSourceFile> = HashMap::new();
+        let usages = self.settings.code_vision_usages;
         for (range, _, _, _, _, name_start) in &candidates {
+            if !usages {
+                break;
+            }
             let Some((_, locations)) =
                 self.find_occurrences_cached(&uri, *name_start, false, &mut reference_source_cache)
             else {
@@ -4144,7 +4834,11 @@ impl Server {
             return Value::Array(Vec::new());
         };
         let mut hints: Vec<(usize, Value)> = Vec::new();
+        let parameter_mode = self.settings.inlay_parameter_names.clone();
         for call in &model.calls {
+            if parameter_mode == "none" {
+                break;
+            }
             if call.args.is_empty()
                 || !in_range(call.paren_start)
                 || (range_bytes.is_some()
@@ -4174,6 +4868,9 @@ impl Server {
                 if argument == name.as_str() {
                     continue;
                 }
+                if parameter_mode == "literals" && !is_literal_argument(argument) {
+                    continue;
+                }
                 hints.push((
                     *arg_start,
                     json!({
@@ -4185,6 +4882,9 @@ impl Server {
             }
         }
         for local in &model.locals {
+            if !self.settings.inlay_types {
+                break;
+            }
             if local.type_display.is_empty() || local.type_display == "var" {
                 continue;
             }
@@ -4245,7 +4945,7 @@ impl Server {
         let Some(document) = self.open.get(uri) else {
             return Value::Array(Vec::new());
         };
-        let formatted = formatter::format_document(&document.text);
+        let formatted = format_document_with(&document.text, &self.format_options, params);
         if formatted == document.text {
             return Value::Array(Vec::new());
         }
@@ -4257,6 +4957,19 @@ impl Server {
             },
             "newText": formatted
         })])
+    }
+
+    pub(crate) fn format_options_for(&self, params: &Value) -> formatter::FormatOptions {
+        let mut options = self.format_options.clone();
+        apply_format_settings(&mut options, params.get("options").unwrap_or(&Value::Null));
+        apply_editorconfig_text(&mut options, params);
+        options
+    }
+
+    pub(crate) fn format_document_text(&self, text: &str, params: &Value) -> String {
+        let mut options = self.format_options_for(params);
+        apply_format_settings(&mut options, params.get("options").unwrap_or(&Value::Null));
+        formatter::format_with_options(text, &options)
     }
 
     fn folding_range(&mut self, params: &Value) -> Value {
@@ -5707,20 +6420,25 @@ impl Server {
             return;
         };
         let (sender, receiver) = mpsc::channel();
+        let events = self.events.clone();
         let _ = std::thread::Builder::new()
             .name("arro-scan".to_owned())
             .stack_size(32 * 1024 * 1024)
             .spawn(move || {
                 let mut files = Vec::new();
                 scan_root(&root, &mut files);
-                let _ = sender.send(files);
+                if sender.send(files).is_ok() {
+                    let _ = events.send(Event::ScanReady);
+                }
             });
         self.scan_receiver = Some(receiver);
     }
 
     fn workspace_files(&mut self) -> &[WorkspaceFile] {
         if self.files.is_none() {
-            let scanned = if let Some(receiver) = self.scan_receiver.take() {
+            let scanned = if let Some(files) = self.scanned_files.take() {
+                Some(files)
+            } else if let Some(receiver) = self.scan_receiver.take() {
                 match receiver.recv() {
                     Ok(files) => Some(files),
                     Err(_) => {
@@ -5733,43 +6451,210 @@ impl Server {
             } else {
                 None
             };
-            let mut files = scanned.unwrap_or_else(|| {
+            let files = scanned.unwrap_or_else(|| {
                 let mut files = Vec::new();
                 if let Some(root) = &self.root {
                     scan_root(root, &mut files);
                 }
                 files
             });
-            // Register closed-file semantics before re-parsing open documents
-            // so project-wide type inference can see them immediately.
-            let entries: Vec<(String, Arc<SemanticModel>)> = files
-                .iter()
-                .filter_map(|file| {
-                    file.semantics
-                        .as_ref()
-                        .map(|model| (file.uri.clone(), model.clone()))
-                })
-                .collect();
-            crate::semantic::replace_all(entries);
-            let open_uris: Vec<String> = self.open.keys().cloned().collect();
-            for uri in open_uris {
-                if let Some(document) = self.open.get_mut(&uri) {
-                    document.reparse_model();
-                }
-                if let Some(document) = self.open.get(&uri)
-                    && document.path.is_some()
-                {
-                    let entry = workspace_file_from_document(&uri, document);
-                    if let Some(model) = entry.semantics.clone() {
-                        crate::semantic::register_file(&uri, model);
-                    }
-                    upsert_workspace_file(&mut files, entry);
-                }
-            }
-            self.files = Some(files);
-            self.diagnostics_stale = true;
+            self.install_scanned_files(files);
         }
         self.files.as_deref().unwrap_or(&[])
+    }
+
+    fn install_scanned_files(&mut self, mut files: Vec<WorkspaceFile>) {
+        // Files changed on disk while the scan was running may have been read
+        // before or during the write; replace them with the current disk state.
+        let dirty: Vec<PathBuf> = self.dirty_disk_paths.drain().collect();
+        for path in dirty {
+            match scan_single_file(&path) {
+                Some(file) => upsert_workspace_file(&mut files, file),
+                None => files.retain(|file| file.path != path),
+            }
+        }
+        // Register closed-file semantics before re-parsing open documents
+        // so project-wide type inference can see them immediately.
+        let entries: Vec<(String, Arc<SemanticModel>)> = files
+            .iter()
+            .filter_map(|file| {
+                file.semantics
+                    .as_ref()
+                    .map(|model| (file.uri.clone(), model.clone()))
+            })
+            .collect();
+        crate::semantic::replace_all(entries);
+        let open_uris: Vec<String> = self.open.keys().cloned().collect();
+        for uri in open_uris {
+            if let Some(document) = self.open.get_mut(&uri) {
+                document.reparse_model();
+            }
+            if let Some(document) = self.open.get(&uri)
+                && document.path.is_some()
+            {
+                let entry = workspace_file_from_document(&uri, document);
+                if let Some(model) = entry.semantics.clone() {
+                    crate::semantic::register_file(&uri, model);
+                }
+                upsert_workspace_file(&mut files, entry);
+            }
+        }
+        self.files = Some(files);
+        self.diagnostics_stale = true;
+        self.start_background_full_diagnostics();
+    }
+
+    fn start_background_full_diagnostics(&mut self) {
+        self.background_revisions.clear();
+        if !self.settings.background_diagnostics {
+            self.background_generation = self.background_generation.wrapping_add(1);
+            self.background.submit_full(
+                self.background_generation,
+                Vec::new(),
+                self.settings.unresolved_diagnostics,
+                self.settings.inspections.clone(),
+            );
+            return;
+        }
+        let unresolved = self.settings.unresolved_diagnostics;
+        let open_paths: HashSet<PathBuf> = self
+            .open
+            .values()
+            .filter_map(|document| document.path.clone())
+            .collect();
+        let jobs: Vec<(String, PathBuf, u64)> = self
+            .files
+            .as_ref()
+            .map(|files| {
+                files
+                    .iter()
+                    .filter(|file| !open_paths.contains(&file.path))
+                    .map(|file| (file.uri.clone(), file.path.clone(), 0))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.background_generation = self.background_generation.wrapping_add(1);
+        self.background.submit_full(
+            self.background_generation,
+            jobs,
+            unresolved,
+            self.settings.inspections.clone(),
+        );
+    }
+
+    fn schedule_affected_files(&mut self, names: &HashSet<String>) {
+        if !self.settings.background_diagnostics || names.is_empty() || self.files.is_none() {
+            return;
+        }
+        let open_paths: HashSet<PathBuf> = self
+            .open
+            .values()
+            .filter_map(|document| document.path.clone())
+            .collect();
+        let jobs: Vec<(String, PathBuf)> = self
+            .files
+            .as_ref()
+            .into_iter()
+            .flatten()
+            .filter(|file| !open_paths.contains(&file.path))
+            .filter(|file| {
+                let stem = file.path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                if names.contains(stem) {
+                    return true;
+                }
+                let Some(model) = file.semantics.as_ref() else {
+                    return false;
+                };
+                model.types.iter().any(|ty| names.contains(&ty.name))
+                    || model.import_decls.iter().any(|import| {
+                        names.contains(&import.simple_name)
+                            || names
+                                .iter()
+                                .any(|name| import.path.ends_with(&format!(".{name}")))
+                    })
+                    || model
+                        .type_refs
+                        .iter()
+                        .any(|site| names.contains(&site.name))
+            })
+            .map(|file| (file.uri.clone(), file.path.clone()))
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        self.submit_background_files(jobs);
+    }
+
+    /// Called from the main loop on every wake-up. Installs a finished scan and
+    /// returns the notifications of the background diagnostics that are ready.
+    pub fn poll_background(&mut self) -> Vec<Value> {
+        let mut outgoing = Vec::new();
+        if self.files.is_none()
+            && self.scanned_files.is_none()
+            && let Some(receiver) = self.scan_receiver.take()
+        {
+            match receiver.try_recv() {
+                Ok(files) => {
+                    // Register the scanned semantics, reparse open documents with
+                    // project-wide types and publish their full diagnostics now:
+                    // an editor that opened files right after `initialize` must
+                    // not wait for its first request to see unresolved errors.
+                    self.install_scanned_files(files);
+                    self.flush_pending_diagnostics(&mut |message| outgoing.push(message));
+                }
+                Err(mpsc::TryRecvError::Empty) => self.scan_receiver = Some(receiver),
+                Err(mpsc::TryRecvError::Disconnected) => self.start_background_scan(),
+            }
+        }
+        for uri in self.background_pending_empty.drain(..) {
+            self.background_published.remove(&uri);
+            outgoing.push(notification(
+                "textDocument/publishDiagnostics",
+                json!({"uri": uri, "diagnostics": []}),
+            ));
+        }
+        if self.files.is_none() && self.scanned_files.is_none() {
+            return outgoing;
+        }
+        outgoing
+    }
+
+    /// Handles one background diagnostics result delivered by the worker.
+    pub fn on_background_result(&mut self, result: crate::background::Result) -> Vec<Value> {
+        if !self.settings.background_diagnostics
+            || (self.files.is_none() && self.scanned_files.is_none())
+        {
+            return Vec::new();
+        }
+        if result.generation != self.background_generation {
+            return Vec::new();
+        }
+        if let Some(&latest) = self.background_revisions.get(&result.uri)
+            && result.revision < latest
+        {
+            return Vec::new();
+        }
+        if self.open.contains_key(&result.uri) {
+            return Vec::new();
+        }
+        let mut outgoing = Vec::new();
+        let has_problems = !result.diagnostics.is_empty();
+        let previously = self.background_published.contains(&result.uri);
+        if !has_problems && !previously {
+            return outgoing;
+        }
+        if has_problems {
+            if self.background_published.len() < 20_000 {
+                self.background_published.insert(result.uri.clone());
+            }
+        } else {
+            self.background_published.remove(&result.uri);
+        }
+        outgoing.push(notification(
+            "textDocument/publishDiagnostics",
+            json!({"uri": result.uri, "diagnostics": result.diagnostics}),
+        ));
+        outgoing
     }
 }
 
@@ -6401,9 +7286,18 @@ fn line_removal_range(document: &Document, start: usize, end: usize) -> Option<R
     Some(document.lines.range(text, line_start, line_end))
 }
 
-fn organize_imports_edit(document: &Document) -> Option<(Range, String)> {
+fn organize_imports_edit(
+    document: &Document,
+    settings: &ImportSettings,
+) -> Option<(Range, String)> {
     let model = document.model.as_ref()?;
-    if model.import_decls.len() < 2 {
+    if model.import_decls.is_empty()
+        || (model.import_decls.len() < 2
+            && settings.layout.is_empty()
+            && settings.packages_on_demand.is_empty()
+            && settings.threshold >= 99
+            && settings.static_threshold >= 99)
+    {
         return None;
     }
     let first_start = model
@@ -6424,7 +7318,8 @@ fn organize_imports_edit(document: &Document) -> Option<(Range, String)> {
         return None;
     }
     let mut seen = HashSet::new();
-    let mut entries: Vec<(bool, String, String)> = Vec::new();
+    let mut regular: Vec<(String, String)> = Vec::new(); // (path, statement)
+    let mut statics: Vec<(String, String)> = Vec::new();
     for import in &model.import_decls {
         if !seen.insert((import.path.clone(), import.is_static)) {
             continue;
@@ -6435,17 +7330,138 @@ fn organize_imports_edit(document: &Document) -> Option<(Range, String)> {
         let statement = document.text[import.span_start..import.span_end]
             .trim()
             .to_owned();
-        entries.push((import.is_static, import.path.clone(), statement));
+        if import.is_static {
+            statics.push((import.path.clone(), statement));
+        } else {
+            regular.push((import.path.clone(), statement));
+        }
     }
-    if entries.is_empty() {
+    if regular.is_empty() && statics.is_empty() {
         return None;
     }
-    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let new_text = entries
-        .iter()
-        .map(|(_, _, statement)| statement.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+
+    // On-demand thresholds and always-on-demand packages.
+    let mut regular_groups: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for (path, statement) in regular {
+        let package = path
+            .rsplit_once('.')
+            .map(|(package, _)| package.to_owned())
+            .unwrap_or_default();
+        regular_groups
+            .entry(package)
+            .or_default()
+            .push((path, statement));
+    }
+    let mut regular_entries: Vec<(String, String)> = Vec::new();
+    for (package, entries) in regular_groups {
+        let on_demand =
+            settings.packages_on_demand.contains(&package) || entries.len() >= settings.threshold;
+        if on_demand && !package.is_empty() {
+            regular_entries.push((format!("{package}.{}", "*"), format!("import {package}.*;")));
+        } else {
+            regular_entries.extend(entries);
+        }
+    }
+    let mut static_groups: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for (path, statement) in statics {
+        let owner = path
+            .rsplit_once('.')
+            .map(|(owner, _)| owner.to_owned())
+            .unwrap_or_default();
+        static_groups
+            .entry(owner)
+            .or_default()
+            .push((path, statement));
+    }
+    let mut static_entries: Vec<(String, String)> = Vec::new();
+    for (owner, entries) in static_groups {
+        let on_demand = entries.len() >= settings.static_threshold
+            || settings.packages_on_demand.contains(&owner);
+        if on_demand && !owner.is_empty() {
+            static_entries.push((format!("{owner}.*"), format!("import static {owner}.*;")));
+        } else {
+            static_entries.extend(entries);
+        }
+    }
+
+    let new_text = if settings.layout.is_empty() {
+        let mut entries = static_entries;
+        entries.extend(regular_entries);
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries
+            .into_iter()
+            .map(|(_, statement)| statement)
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        let mut groups: Vec<Vec<(String, String)>> = vec![Vec::new(); settings.layout.len() + 1];
+        let mut place = |entry: (String, String), is_static: bool| {
+            let path = &entry.0;
+            let mut chosen = None;
+            for (index, layout) in settings.layout.iter().enumerate() {
+                if let ImportLayoutEntry::Package {
+                    name,
+                    static_import,
+                } = layout
+                {
+                    if *static_import != is_static {
+                        continue;
+                    }
+                    if name.is_empty() || path == name || path.starts_with(&format!("{name}.")) {
+                        chosen = Some(index);
+                        break;
+                    }
+                }
+            }
+            let slot = chosen.unwrap_or(settings.layout.len());
+            groups[slot].push(entry);
+        };
+        for entry in static_entries {
+            place(entry, true);
+        }
+        for entry in regular_entries {
+            place(entry, false);
+        }
+        let mut out_lines: Vec<String> = Vec::new();
+        let mut pending_empty = false;
+        for (index, group) in groups.iter_mut().enumerate() {
+            let is_empty_line = matches!(
+                settings.layout.get(index),
+                Some(ImportLayoutEntry::EmptyLine)
+            );
+            if is_empty_line {
+                pending_empty = !out_lines.is_empty();
+                continue;
+            }
+            if group.is_empty() {
+                continue;
+            }
+            group.sort_by(|a, b| a.0.cmp(&b.0));
+            if pending_empty && !out_lines.is_empty() {
+                out_lines.push(String::new());
+            }
+            pending_empty = false;
+            for (_, statement) in group.iter() {
+                out_lines.push(statement.clone());
+            }
+        }
+        if let Some(last) = groups.last() {
+            let mut last = last.clone();
+            last.sort_by(|a, b| a.0.cmp(&b.0));
+            if !last.is_empty() {
+                if pending_empty && !out_lines.is_empty() {
+                    out_lines.push(String::new());
+                }
+                for (_, statement) in last {
+                    out_lines.push(statement);
+                }
+            }
+        }
+        out_lines.join("\n")
+    };
+    if new_text.is_empty() && current_block.trim().is_empty() {
+        return None;
+    }
     if new_text == current_block {
         return None;
     }
@@ -6840,6 +7856,150 @@ fn import_context(document: &Document, offset: usize) -> Option<(bool, String)> 
     Some((is_static, typed.to_owned()))
 }
 
+fn module_directive(text: &str, offset: usize) -> Option<(String, String)> {
+    let line_start = text[..offset.min(text.len())]
+        .rfind('\n')
+        .map_or(0, |i| i + 1);
+    let prefix = text[line_start..offset.min(text.len())].trim_start();
+    if let Some(rest) = prefix.strip_prefix("import module") {
+        let after = &prefix["import module".len()..];
+        if after.is_empty() || after.starts_with(char::is_whitespace) {
+            return Some(("module".to_owned(), rest.trim_start().trim().to_owned()));
+        }
+    }
+    for keyword in ["requires", "exports", "opens"] {
+        let Some(rest) = prefix.strip_prefix(keyword) else {
+            continue;
+        };
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let mut rest = rest.trim_start();
+        if keyword == "requires" {
+            loop {
+                if let Some(after) = rest.strip_prefix("static")
+                    && after.starts_with(char::is_whitespace)
+                {
+                    rest = after.trim_start();
+                    continue;
+                }
+                if let Some(after) = rest.strip_prefix("transitive")
+                    && after.starts_with(char::is_whitespace)
+                {
+                    rest = after.trim_start();
+                    continue;
+                }
+                break;
+            }
+            let typed = rest.split_whitespace().last().unwrap_or("");
+            return Some(("module".to_owned(), typed.to_owned()));
+        }
+        if let Some((_, modules)) = rest.split_once(" to ") {
+            let typed = modules
+                .split(',')
+                .next_back()
+                .unwrap_or("")
+                .split_whitespace()
+                .next_back()
+                .unwrap_or("");
+            return Some(("module".to_owned(), typed.to_owned()));
+        }
+        if rest.trim_end().ends_with(" to") {
+            return Some(("module".to_owned(), String::new()));
+        }
+        let typed = rest.split_whitespace().next().unwrap_or("");
+        return Some(("package".to_owned(), typed.to_owned()));
+    }
+    None
+}
+
+fn module_completion_for(text: &str, offset: usize, files: &[WorkspaceFile]) -> Option<Value> {
+    let (kind, typed) = module_directive(text, offset)?;
+    let typed = typed.trim_end_matches([';', ',']).trim();
+    let mut items = Vec::new();
+    if kind == "module" {
+        for name in crate::builtins::module_names(typed) {
+            items.push(json!({
+                "label": name,
+                "kind": 9,
+                "detail": "module",
+                "sortText": format!("0{name}")
+            }));
+        }
+    } else {
+        let mut packages: Vec<String> = files
+            .iter()
+            .filter(|file| !file.package.is_empty() && file.package.starts_with(typed))
+            .map(|file| file.package.clone())
+            .collect();
+        packages.sort();
+        packages.dedup();
+        for package in packages {
+            items.push(json!({
+                "label": package,
+                "kind": 9,
+                "detail": "package",
+                "sortText": format!("0{package}")
+            }));
+            if items.len() >= MAX_COMPLETION_ITEMS {
+                break;
+            }
+        }
+    }
+    items.truncate(MAX_COMPLETION_ITEMS);
+    Some(json!({"isIncomplete": false, "items": items}))
+}
+
+fn module_definition_for(
+    document: &Document,
+    offset: usize,
+    files: &[WorkspaceFile],
+) -> Option<Value> {
+    let text = &document.text;
+    let line_start = text[..offset.min(text.len())]
+        .rfind('\n')
+        .map_or(0, |i| i + 1);
+    let line_end = text[offset.min(text.len())..]
+        .find('\n')
+        .map_or(text.len(), |i| offset + i);
+    let offset = offset.clamp(line_start, line_end);
+    let is_word = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '$' | '.');
+    let mut start = offset;
+    while start > line_start && text[..start].chars().next_back().is_some_and(is_word) {
+        start -= text[..start].chars().next_back().unwrap().len_utf8();
+    }
+    let mut end = offset;
+    while end < line_end && text[end..].chars().next().is_some_and(is_word) {
+        end += text[end..].chars().next().unwrap().len_utf8();
+    }
+    if start >= end {
+        return None;
+    }
+    let word = &text[start..end];
+    let prefix = text[line_start..start].trim();
+    let module_name = prefix.starts_with("import module")
+        || prefix.contains("requires")
+        || prefix.contains(" to ");
+    if module_name {
+        if let Some(path) = crate::builtins::module_origin(word) {
+            return Some(json!([{
+                "uri": path_to_uri(&path),
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}
+            }]));
+        }
+        return None;
+    }
+    if prefix.starts_with("exports") || prefix.starts_with("opens") {
+        if let Some(file) = files.iter().find(|file| file.package == word) {
+            return Some(json!([{
+                "uri": file.uri,
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}
+            }]));
+        }
+    }
+    None
+}
+
 fn import_completion_for(is_static: bool, typed: &str, files: &[WorkspaceFile]) -> Value {
     let index = builtins();
     let mut items = Vec::new();
@@ -7172,7 +8332,7 @@ fn push_extract_variable(
     }
     actions.push(json!({
         "title": format!("Extract variable '{name}'"),
-        "kind": "refactor.extract",
+        "kind": "refactor.extract.variable",
         "edit": multi_edit_for_uri(uri, document, &edits)
     }));
 }
@@ -7225,7 +8385,7 @@ fn push_extract_constant(
     edits.push((start, end, name.clone()));
     actions.push(json!({
         "title": format!("Extract constant '{name}'"),
-        "kind": "refactor.extract",
+        "kind": "refactor.extract.constant",
         "edit": multi_edit_for_uri(uri, document, &edits)
     }));
 }
@@ -7311,7 +8471,7 @@ fn push_extract_method(
     edits.push((start, end, format!("{name}({});", args.join(", "))));
     actions.push(json!({
         "title": format!("Extract method '{name}'"),
-        "kind": "refactor.extract",
+        "kind": "refactor.extract.function",
         "edit": multi_edit_for_uri(uri, document, &edits)
     }));
 }
@@ -8876,6 +10036,58 @@ fn push_call_signature_quickfix(
     }));
 }
 
+fn is_literal_argument(argument: &str) -> bool {
+    let text = argument.trim();
+    text.starts_with('"')
+        || text.starts_with('\'')
+        || text.starts_with(|ch: char| ch.is_ascii_digit())
+        || (text.starts_with('-') && text[1..].starts_with(|ch: char| ch.is_ascii_digit()))
+        || matches!(text, "true" | "false" | "null")
+}
+
+pub(crate) fn apply_format_settings(options: &mut formatter::FormatOptions, settings: &Value) {
+    if !settings.is_object() {
+        return;
+    }
+    if let Some(format) = settings.get("format") {
+        options.apply_json(format);
+    }
+    if let Some(code_style) = settings.get("codeStyle") {
+        options.apply_json(code_style);
+    }
+    if let Some(java) = settings.get("java") {
+        if let Some(format) = java.get("format") {
+            options.apply_json(format);
+        }
+        if let Some(code_style) = java.get("codeStyle") {
+            options.apply_json(code_style);
+        }
+    }
+    options.apply_json(settings);
+}
+
+fn apply_editorconfig_text(options: &mut formatter::FormatOptions, params: &Value) {
+    let Some(options_value) = params.get("options") else {
+        return;
+    };
+    for key in ["editorconfig", "editorConfig", "editorconfigText"] {
+        if let Some(text) = options_value.get(key).and_then(Value::as_str) {
+            formatter::apply_editorconfig(options, text);
+        }
+    }
+}
+
+pub(crate) fn format_document_with(
+    text: &str,
+    base: &formatter::FormatOptions,
+    params: &Value,
+) -> String {
+    let mut options = base.clone();
+    apply_format_settings(&mut options, params.get("options").unwrap_or(&Value::Null));
+    apply_editorconfig_text(&mut options, params);
+    formatter::format_with_options(text, &options)
+}
+
 fn is_project_metadata_path(path: &Path) -> bool {
     let name = path
         .file_name()
@@ -8890,32 +10102,60 @@ fn is_project_metadata_path(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("jar"))
 }
 
-fn publish_document_diagnostics(
+fn configured_severity(
+    inspections: &HashMap<String, String>,
+    suffix: &str,
+    default: u64,
+) -> Option<u64> {
+    let full = format!("org.eclipse.jdt.core.compiler.problem.{suffix}");
+    let Some(value) = inspections.get(&full).or_else(|| inspections.get(suffix)) else {
+        return Some(default);
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "ignore" | "off" | "false" | "disabled" => None,
+        "error" | "true" => Some(1),
+        "warning" => Some(2),
+        "info" | "information" => Some(3),
+        _ => Some(default),
+    }
+}
+
+fn document_diagnostics_params(
     uri: &str,
     document: &Document,
     workspace_known: bool,
     unresolved_enabled: bool,
-    send: &mut dyn FnMut(Value),
-) {
+    inspections: &HashMap<String, String>,
+) -> Value {
     let len = document.text.len();
     let mut diagnostics: Vec<Value> = document
         .index
         .issues
         .iter()
-        .map(|issue| {
+        .filter_map(|issue| {
             let start = issue.start.min(len);
             let end = issue.end.min(len).max(start);
-            let severity = if issue.message.starts_with("duplicate import '") {
+            let (message, code) = crate::diagnostics::canonical_legacy(&issue.message, None);
+            let severity = if message.starts_with("duplicate import '") {
                 2
+            } else if message == "unreachable statement" {
+                configured_severity(inspections, "deadCode", 1).unwrap_or(0)
             } else {
                 1
             };
-            json!({
+            if severity == 0 {
+                return None;
+            }
+            let mut diagnostic = json!({
                 "range": document.lines.range(&document.text, start, end),
                 "severity": severity,
                 "source": "arro-jls",
-                "message": issue.message
-            })
+                "message": message
+            });
+            if let Some(code) = code {
+                diagnostic["code"] = json!(code);
+            }
+            Some(diagnostic)
         })
         .collect();
     let is_module_info = document
@@ -8958,16 +10198,22 @@ fn publish_document_diagnostics(
             let end = issue.end.min(len).max(start);
             let range = document.lines.range(&document.text, start, end);
             let line = u64::from(range.start.line);
-            legacy.push((line, Some(issue.code.to_owned()), issue.message.clone()));
+            let (message, code) =
+                crate::diagnostics::canonical_legacy(&issue.message, Some(issue.code));
+            let code = code.unwrap_or(issue.code);
+            legacy.push((line, Some(code.to_owned()), message.clone()));
             diagnostics.push(json!({
                 "range": range,
                 "severity": 1,
                 "source": "arro-jls",
-                "code": issue.code,
-                "message": issue.message
+                "code": code,
+                "message": message
             }));
         }
         if workspace_known && let Some(analysis) = &model.analysis {
+            let has_unresolved_import = diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "unresolved-import");
             let mut legacy_by_line: HashMap<u64, Vec<(Option<String>, String)>> = HashMap::new();
             for (legacy_line, legacy_code, legacy_message) in &legacy {
                 legacy_by_line
@@ -9003,6 +10249,12 @@ fn publish_document_diagnostics(
                         | "duplicate-type"
                         | "duplicate-local"
                 ) {
+                    continue;
+                }
+                if has_unresolved_import
+                    && (issue.message.starts_with("cannot find symbol: ")
+                        || issue.code.starts_with("unresolved-"))
+                {
                     continue;
                 }
                 let redundant = legacy_by_line.get(&line).is_some_and(|entries| {
@@ -9074,17 +10326,50 @@ fn publish_document_diagnostics(
             }
         }
     }
-    add_unused_member_warnings(document, len, &mut diagnostics);
-    for import in unused_imports(document) {
-        let start = import.span_start.min(len);
-        let end = import.span_end.min(len).max(start);
-        diagnostics.push(json!({
-            "range": document.lines.range(&document.text, start, end),
-            "severity": 2,
-            "source": "arro-jls",
-            "code": "unused-import",
-            "message": format!("unused import '{}'", import.path)
-        }));
+    let new_inspections_enabled = inspections.keys().any(|key| {
+        let suffix = key.rsplit('.').next().unwrap_or(key.as_str());
+        crate::inspections::is_inspection_suffix(suffix)
+    });
+    if new_inspections_enabled {
+        for finding in
+            crate::inspections::analyze(&document.text, &document.index, document.model.as_ref())
+        {
+            let full = format!("org.eclipse.jdt.core.compiler.problem.{}", finding.suffix);
+            if !inspections.contains_key(&full) && !inspections.contains_key(finding.suffix) {
+                continue;
+            }
+            let Some(severity) = configured_severity(inspections, finding.suffix, finding.severity)
+            else {
+                continue;
+            };
+            if severity == 1 {
+                // Inspections are warnings only; never turn them into errors.
+                continue;
+            }
+            let start = finding.start.min(len);
+            let end = finding.end.min(len).max(start);
+            diagnostics.push(json!({
+                "range": document.lines.range(&document.text, start, end),
+                "severity": severity,
+                "source": "arro-jls",
+                "code": finding.code,
+                "message": finding.message
+            }));
+        }
+    }
+    add_unused_member_warnings(document, len, &mut diagnostics, inspections);
+    if let Some(severity) = configured_severity(inspections, "unusedImport", 2) {
+        for import in unused_imports(document) {
+            let start = import.span_start.min(len);
+            let end = import.span_end.min(len).max(start);
+            diagnostics.push(json!({
+                "range": document.lines.range(&document.text, start, end),
+                "severity": severity,
+                "source": "arro-jls",
+                "code": "unused-import",
+                "message": format!("unused import '{}'", import.path)
+            }));
+        }
     }
     diagnostics.sort_by_key(|diagnostic| {
         (
@@ -9098,7 +10383,50 @@ fn publish_document_diagnostics(
     if let Some(version) = document.version {
         params["version"] = json!(version);
     }
+    params
+}
+
+fn publish_document_diagnostics(
+    uri: &str,
+    document: &Document,
+    workspace_known: bool,
+    unresolved_enabled: bool,
+    inspections: &HashMap<String, String>,
+    send: &mut dyn FnMut(Value),
+) {
+    let params = document_diagnostics_params(
+        uri,
+        document,
+        workspace_known,
+        unresolved_enabled,
+        inspections,
+    );
     send(notification("textDocument/publishDiagnostics", params));
+}
+
+/// Diagnostics of a closed workspace file, computed on the background worker.
+pub(crate) fn background_diagnostics(
+    uri: &str,
+    path: &Path,
+    unresolved_enabled: bool,
+    inspections: &HashMap<String, String>,
+) -> Option<Vec<Value>> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_SCAN_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let _snapshot = crate::semantic::analysis_snapshot();
+    let document = Document::new(uri, text, None, true);
+    let params = document_diagnostics_params(uri, &document, true, unresolved_enabled, inspections);
+    Some(
+        params
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+    )
 }
 
 fn count_ident_occurrences(text: &str, name: &str) -> usize {
@@ -9156,7 +10484,12 @@ fn identifier_counts(text: &str) -> HashMap<&str, usize> {
     counts
 }
 
-fn add_unused_member_warnings(document: &Document, len: usize, diagnostics: &mut Vec<Value>) {
+fn add_unused_member_warnings(
+    document: &Document,
+    len: usize,
+    diagnostics: &mut Vec<Value>,
+    inspections: &HashMap<String, String>,
+) {
     if document
         .model
         .as_ref()
@@ -9171,12 +10504,15 @@ fn add_unused_member_warnings(document: &Document, len: usize, diagnostics: &mut
         return;
     }
     let counts = identifier_counts(&document.text);
-    let mut push_warning = |start: usize, end: usize, code: &str, message: String| {
+    let mut push_warning = |start: usize, end: usize, code: &str, suffix: &str, message: String| {
+        let Some(severity) = configured_severity(inspections, suffix, 2) else {
+            return;
+        };
         let start = start.min(len);
         let end = end.min(len).max(start);
         diagnostics.push(json!({
             "range": document.lines.range(&document.text, start, end),
-            "severity": 2,
+            "severity": severity,
             "source": "arro-jls",
             "code": code,
             "message": message
@@ -9191,6 +10527,7 @@ fn add_unused_member_warnings(document: &Document, len: usize, diagnostics: &mut
                 decl.name_start,
                 decl.name_end,
                 "unused-variable",
+                "unusedLocalVariable",
                 format!("local variable '{}' is never used", decl.name),
             );
         }
@@ -9212,6 +10549,7 @@ fn add_unused_member_warnings(document: &Document, len: usize, diagnostics: &mut
                 member.name_start,
                 member.name_end,
                 "unused-private-member",
+                "unusedPrivateMember",
                 format!("private {kind} '{}' is never used", member.name),
             );
         }
@@ -9422,6 +10760,43 @@ fn completion_kind(kind: SymbolKind) -> u32 {
         SymbolKind::Class | SymbolKind::Record => 7,
         SymbolKind::Interface => 8,
         SymbolKind::Enum => 13,
+    }
+}
+
+fn import_additional_edit(document: &Document, fqn: &str, simple_name: &str) -> Option<Value> {
+    let model = document.model.as_ref()?;
+    if model.types.iter().any(|ty| ty.name == simple_name) {
+        return None;
+    }
+    let (package, _) = fqn.rsplit_once('.').unwrap_or(("", fqn));
+    if package == model.package {
+        return None;
+    }
+    if model.import_decls.iter().any(|import| {
+        !import.is_static
+            && ((!import.is_wildcard && import.simple_name == simple_name)
+                || (import.is_wildcard && import.path == format!("{package}.*")))
+    }) {
+        return None;
+    }
+    let (insert_offset, new_text) = import_insert_edit(model, fqn);
+    let range = document
+        .lines
+        .range(&document.text, insert_offset, insert_offset);
+    Some(json!({"range": range, "newText": new_text}))
+}
+
+fn import_insert_edit(model: &SemanticModel, fqn: &str) -> (usize, String) {
+    if let Some(last) = model
+        .import_decls
+        .iter()
+        .max_by_key(|import| import.span_end)
+    {
+        (last.span_end, format!("\nimport {fqn};"))
+    } else if let Some((_, end)) = model.package_span {
+        (end, format!("\nimport {fqn};"))
+    } else {
+        (0, format!("import {fqn};\n\n"))
     }
 }
 
@@ -9819,21 +11194,43 @@ fn collect_member_occurrences(
             else {
                 continue;
             };
-            if receiver_token.kind != TokKind::Ident {
-                continue;
-            }
-            let receiver = java::token_text(text, receiver_token);
-            if receiver == "this" {
-                enclosing_model_type_name(model, token.start)
-                    .is_some_and(|name| hierarchy.is_subtype(&name, owner))
-            } else if receiver == "super" {
-                enclosing_model_type_name(model, token.start)
-                    .is_some_and(|name| name != owner && hierarchy.is_subtype(&name, owner))
+            if receiver_token.kind == TokKind::Ident {
+                let receiver = java::token_text(text, receiver_token);
+                if receiver == "this" {
+                    enclosing_model_type_name(model, token.start)
+                        .is_some_and(|name| hierarchy.is_subtype(&name, owner))
+                } else if receiver == "super" {
+                    enclosing_model_type_name(model, token.start)
+                        .is_some_and(|name| name != owner && hierarchy.is_subtype(&name, owner))
+                } else {
+                    let receiver_type = model
+                        .variable_type(receiver, token.start)
+                        .unwrap_or_else(|| receiver.to_owned());
+                    let (base, _) = split_type_display(&receiver_type);
+                    hierarchy.is_subtype(base, owner)
+                }
+            } else if receiver_token.kind == TokKind::RParen {
+                let call = model
+                    .calls
+                    .iter()
+                    .filter(|call| call.paren_end == receiver_token.end)
+                    .max_by_key(|call| call.paren_start)
+                    .or_else(|| {
+                        model.calls.iter().find(|call| {
+                            call.paren_start <= receiver_token.start
+                                && call.paren_end >= receiver_token.end
+                        })
+                    });
+                let Some(call) = call else {
+                    continue;
+                };
+                let Some(display) = call_result_display(model, call) else {
+                    continue;
+                };
+                let (base, _) = split_type_display(&display);
+                hierarchy.is_subtype(base, owner)
             } else {
-                let receiver_type = model
-                    .variable_type(receiver, token.start)
-                    .unwrap_or_else(|| receiver.to_owned());
-                hierarchy.is_subtype(&receiver_type, owner)
+                continue;
             }
         } else if prev_is_method_ref {
             let Some(receiver_token) = index
@@ -10264,3 +11661,68 @@ const JAVA_KEYWORDS: &[&str] = &[
     "false",
     "null",
 ];
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn background_result(uri: &str, revision: u64) -> crate::background::Result {
+        crate::background::Result {
+            generation: 0,
+            revision,
+            uri: uri.to_owned(),
+            diagnostics: vec![json!({"message": "problem"})],
+        }
+    }
+
+    #[test]
+    fn background_diagnostics_are_dropped_while_a_file_is_open_or_superseded() {
+        let (events, _received) = mpsc::channel();
+        let mut server = Server::new(events);
+        let uri = "file:///tmp/PublicationOpen.java";
+        server.handle(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {
+                    "uri": uri,
+                    "languageId": "java",
+                    "version": 1,
+                    "text": "class PublicationOpen {}"
+                }}
+            }),
+            &mut |_| {},
+        );
+        server.files = Some(Vec::new());
+        server.background_generation = 0;
+        assert!(
+            server
+                .on_background_result(background_result(uri, 0))
+                .is_empty(),
+            "an open document must ignore background diagnostics"
+        );
+        server.handle(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": {"textDocument": {"uri": uri}}
+            }),
+            &mut |_| {},
+        );
+        let latest = *server.background_revisions.get(uri).unwrap();
+        assert!(latest > 0);
+        assert!(
+            server
+                .on_background_result(background_result(uri, latest - 1))
+                .is_empty(),
+            "a superseded background revision must be dropped"
+        );
+        let accepted = server.on_background_result(background_result(uri, latest));
+        assert_eq!(accepted.len(), 1, "{accepted:?}");
+        assert_eq!(
+            accepted[0]["params"]["diagnostics"][0]["message"],
+            "problem"
+        );
+    }
+}

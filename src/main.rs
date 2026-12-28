@@ -1,22 +1,27 @@
 //! arro-jls: a small pure-Rust Java language server speaking LSP over stdio.
 
 mod archive;
+mod background;
 mod builtins;
 mod classfile;
 mod comments;
 mod compat;
+mod debug;
 mod definite;
 mod diagnostics;
 mod formatter;
 mod generate;
+mod inspections;
 mod java;
 mod javadoc;
 mod jimage;
 mod lombok;
 mod model;
 mod overrides;
+mod postfix;
 mod project;
 mod protocol;
+mod publication;
 mod resilient;
 mod semantic;
 mod server;
@@ -28,28 +33,66 @@ mod types;
 mod unresolved;
 
 use std::io::{self, BufReader, BufWriter, Write};
+use std::sync::mpsc;
 
-use server::Server;
+use server::{Event, Server};
 
 fn run_server() -> i32 {
-    let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut input = BufReader::new(stdin.lock());
     let mut output = BufWriter::new(stdout.lock());
-    let mut server = Server::new();
+    // One channel carries client messages and all background results, so an
+    // idle server sleeps in a blocking receive without any wake-ups.
+    let (events_tx, events) = mpsc::channel::<Event>();
+    let mut server = Server::new(events_tx.clone());
     eprintln!("arro-jls: started");
 
-    loop {
-        let message = match protocol::read_message(&mut input) {
-            Ok(Some(message)) => message,
-            Ok(None) => break,
-            Err(error) => {
+    // Read stdin on its own thread so the main loop can also publish background
+    // diagnostics while the client is idle.
+    let _reader = std::thread::Builder::new()
+        .name("arro-stdin".to_owned())
+        .spawn(move || {
+            let stdin = io::stdin();
+            let mut input = BufReader::new(stdin.lock());
+            loop {
+                match protocol::read_message(&mut input) {
+                    Ok(Some(message)) => {
+                        if events_tx.send(Event::Client(Ok(message))).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = events_tx.send(Event::InputClosed);
+                        break;
+                    }
+                    Err(error) => {
+                        let _ = events_tx.send(Event::Client(Err(error.to_string())));
+                        break;
+                    }
+                }
+            }
+        });
+
+    while let Ok(event) = events.recv() {
+        let mut outgoing = Vec::new();
+        let mut keep_running = true;
+        match event {
+            Event::Client(Ok(message)) => {
+                keep_running = server.handle(message, &mut |message| outgoing.push(message));
+                outgoing.extend(server.poll_background());
+            }
+            Event::Client(Err(error)) => {
                 eprintln!("arro-jls: cannot read message: {error}");
                 return 1;
             }
-        };
-        let mut outgoing = Vec::new();
-        let keep_running = server.handle(message, &mut |message| outgoing.push(message));
+            Event::InputClosed => break,
+            Event::ScanReady => {
+                outgoing.extend(server.poll_background());
+            }
+            Event::Background(result) => {
+                outgoing.extend(server.on_background_result(result));
+                outgoing.extend(server.poll_background());
+            }
+        }
         for message in outgoing {
             if let Err(error) = protocol::write_message(&mut output, &message) {
                 eprintln!("arro-jls: cannot write message: {error}");

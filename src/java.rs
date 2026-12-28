@@ -1050,8 +1050,8 @@ pub fn parse(text: &str) -> JavaIndex {
                         .get(j)
                         .is_some_and(|tok| tok.kind == TokKind::Comma));
             if boundary {
-                if j > comp_start {
-                    if let Some(name_tok) = index.tokens[comp_start..j]
+                if j > comp_start
+                    && let Some(name_tok) = index.tokens[comp_start..j]
                         .iter()
                         .rev()
                         .find(|tok| {
@@ -1060,20 +1060,19 @@ pub fn parse(text: &str) -> JavaIndex {
                                 && !is_modifier_word(token_text(text, tok))
                         })
                         .copied()
-                    {
-                        let component_name = token_text(text, &name_tok).to_owned();
-                        index.symbols.push(Symbol {
-                            name: component_name,
-                            kind: SymbolKind::Field,
-                            detail: collapse(&text[index.tokens[comp_start].start..name_tok.end]),
-                            start: index.tokens[comp_start].start,
-                            end: index.tokens[j - 1].end,
-                            name_start: name_tok.start,
-                            name_end: name_tok.end,
-                            parent: Some(t.symbol),
-                            supertypes: Vec::new(),
-                        });
-                    }
+                {
+                    let component_name = token_text(text, &name_tok).to_owned();
+                    index.symbols.push(Symbol {
+                        name: component_name,
+                        kind: SymbolKind::Field,
+                        detail: collapse(&text[index.tokens[comp_start].start..name_tok.end]),
+                        start: index.tokens[comp_start].start,
+                        end: index.tokens[j - 1].end,
+                        name_start: name_tok.start,
+                        name_end: name_tok.end,
+                        parent: Some(t.symbol),
+                        supertypes: Vec::new(),
+                    });
                 }
                 j += 1;
                 comp_start = j;
@@ -1195,8 +1194,7 @@ pub fn parse(text: &str) -> JavaIndex {
                             &detail,
                             &mut index.symbols,
                             type_symbol,
-                            index.tokens[start_tok].start,
-                            token.end,
+                            (index.tokens[start_tok].start, token.end),
                         );
                     }
                 }
@@ -1208,17 +1206,16 @@ pub fn parse(text: &str) -> JavaIndex {
             if token.kind == TokKind::Ident
                 && !(i > 0 && index.tokens[i - 1].kind == TokKind::Dot)
                 && is_type_declaration_word(token_text(text, &token))
-            {
-                if let Some(nested) = types.iter().find(|t| {
+                && let Some(nested) = types.iter().find(|t| {
                     t.symbol != type_symbol
                         && index.symbols[t.symbol].parent == Some(type_symbol)
                         && index.tokens[t.open].start >= token.start
                         && index.tokens.get(t.close).map_or(text.len(), |tok| tok.end) <= type_end
-                }) {
-                    i = nested.close + 1;
-                    start_tok = i;
-                    continue;
-                }
+                })
+            {
+                i = nested.close + 1;
+                start_tok = i;
+                continue;
             }
             i += 1;
         }
@@ -1351,22 +1348,22 @@ fn parse_enum_constants(
                 let name_tok = index.tokens[i];
                 i += 1;
                 let mut detail_end = name_tok.end;
-                if i < close && index.tokens[i].kind == TokKind::LParen {
-                    if let Some(close_paren) =
+                if i < close
+                    && index.tokens[i].kind == TokKind::LParen
+                    && let Some(close_paren) =
                         matching(&index.tokens, i, TokKind::LParen, TokKind::RParen)
-                    {
-                        detail_end = index.tokens[close_paren].end;
-                        i = close_paren + 1;
-                    }
+                {
+                    detail_end = index.tokens[close_paren].end;
+                    i = close_paren + 1;
                 }
                 let mut end_byte = detail_end;
-                if i < close && index.tokens[i].kind == TokKind::LBrace {
-                    if let Some(close_body) =
+                if i < close
+                    && index.tokens[i].kind == TokKind::LBrace
+                    && let Some(close_body) =
                         matching(&index.tokens, i, TokKind::LBrace, TokKind::RBrace)
-                    {
-                        end_byte = index.tokens[close_body].end;
-                        i = close_body + 1;
-                    }
+                {
+                    end_byte = index.tokens[close_body].end;
+                    i = close_body + 1;
                 }
                 index.symbols.push(Symbol {
                     name: token_text(text, &name_tok).to_owned(),
@@ -1721,9 +1718,9 @@ fn parse_fields(
     detail: &str,
     out: &mut Vec<Symbol>,
     parent: usize,
-    decl_start_byte: usize,
-    decl_end_byte: usize,
+    span: (usize, usize),
 ) {
+    let (decl_start_byte, decl_end_byte) = span;
     let segment = &tokens[range.clone()];
     if segment.is_empty() {
         return;

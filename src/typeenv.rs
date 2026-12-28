@@ -114,8 +114,20 @@ impl ClassInfo {
             return Subst::new();
         }
         let mut subst = Subst::new();
+        // Missing arguments mean the type is either raw or not inferred yet.
+        // General analysis stays conservative (unknown) so it never reports
+        // false errors; the debugger enables exact erasure for real raw types.
+        let raw = args.is_empty() && types::raw_erasure_enabled();
         for (index, param) in self.type_params.iter().enumerate() {
-            let arg = args.get(index).copied().unwrap_or_else(types::unknown);
+            let arg = if raw {
+                param
+                    .bounds
+                    .first()
+                    .map(|&bound| types::raw_erase(bound))
+                    .unwrap_or_else(types::root_object)
+            } else {
+                args.get(index).copied().unwrap_or_else(types::unknown)
+            };
             subst.insert(param.var, arg);
         }
         subst
@@ -892,8 +904,8 @@ impl Universe {
             return None;
         }
         let workspace = crate::semantic::resolve_fqn_type(key);
-        if let Some((uri, _, _)) = &workspace
-            && let Some(info) = cached_workspace_class(uri, key)
+        if let Some((uri, model, _)) = &workspace
+            && let Some(info) = cached_workspace_class(uri, key, model)
         {
             self.cache.insert(key.to_owned(), info.clone());
             return Some(info);
@@ -908,7 +920,7 @@ impl Universe {
         let info = if let Some((uri, model, index)) = workspace {
             let built = self.build_workspace_class(key, &uri, &model, index);
             if let Some(info) = &built {
-                store_workspace_class(&uri, key, Arc::new(info.clone()));
+                store_workspace_class(&uri, key, Arc::new(info.clone()), model.clone());
             }
             built
         } else if let Some(ty) = self.lookup_builtin(key) {
@@ -2881,25 +2893,36 @@ fn visibility_of(member: &crate::model::MemberType) -> Visibility {
     }
 }
 
-fn workspace_class_cache()
--> &'static std::sync::RwLock<HashMap<String, HashMap<String, Arc<ClassInfo>>>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::RwLock<HashMap<String, HashMap<String, Arc<ClassInfo>>>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+type WorkspaceClassCache = HashMap<String, HashMap<String, (Arc<SemanticModel>, Arc<ClassInfo>)>>;
+
+thread_local! {
+    static WORKSPACE_CLASS_CACHE: std::cell::RefCell<WorkspaceClassCache> =
+        std::cell::RefCell::new(HashMap::new());
+    static BUILTIN_CLASS_CACHE: std::cell::RefCell<HashMap<String, Arc<ClassInfo>>> =
+        std::cell::RefCell::new(HashMap::new());
 }
 
-fn cached_workspace_class(uri: &str, key: &str) -> Option<Arc<ClassInfo>> {
-    workspace_class_cache()
-        .read()
-        .ok()?
-        .get(uri)?
-        .get(key)
-        .cloned()
+fn cached_workspace_class(
+    uri: &str,
+    key: &str,
+    model: &Arc<SemanticModel>,
+) -> Option<Arc<ClassInfo>> {
+    WORKSPACE_CLASS_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        let (cached_model, info) = cache.get(uri)?.get(key)?;
+        // A cached class is only valid for the exact semantic model it was built
+        // from; a re-registration of the same URI must not reuse it.
+        if Arc::ptr_eq(cached_model, model) {
+            Some(info.clone())
+        } else {
+            None
+        }
+    })
 }
 
-fn store_workspace_class(uri: &str, key: &str, info: Arc<ClassInfo>) {
-    if let Ok(mut cache) = workspace_class_cache().write() {
+fn store_workspace_class(uri: &str, key: &str, info: Arc<ClassInfo>, model: Arc<SemanticModel>) {
+    WORKSPACE_CLASS_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
         let entries: usize = cache.values().map(|inner| inner.len()).sum();
         if entries > 2048 {
             cache.clear();
@@ -2907,45 +2930,33 @@ fn store_workspace_class(uri: &str, key: &str, info: Arc<ClassInfo>) {
         cache
             .entry(uri.to_owned())
             .or_default()
-            .insert(key.to_owned(), info);
-    }
+            .insert(key.to_owned(), (model, info));
+    });
 }
 
 pub fn invalidate_workspace_classes(uri: &str) {
-    if let Ok(mut cache) = workspace_class_cache().write() {
-        cache.remove(uri);
-    }
+    WORKSPACE_CLASS_CACHE.with(|cell| {
+        cell.borrow_mut().remove(uri);
+    });
 }
 
 pub fn clear_workspace_classes() {
-    if let Ok(mut cache) = workspace_class_cache().write() {
-        cache.clear();
-    }
-    if let Ok(mut cache) = builtin_class_cache().write() {
-        cache.clear();
-    }
-}
-
-fn builtin_class_cache() -> &'static std::sync::RwLock<HashMap<String, Arc<ClassInfo>>> {
-    static CACHE: std::sync::OnceLock<std::sync::RwLock<HashMap<String, Arc<ClassInfo>>>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+    WORKSPACE_CLASS_CACHE.with(|cell| cell.borrow_mut().clear());
+    BUILTIN_CLASS_CACHE.with(|cell| cell.borrow_mut().clear());
 }
 
 fn cached_builtin_class(key: &str) -> Option<Arc<ClassInfo>> {
-    builtin_class_cache()
-        .read()
-        .ok()
-        .and_then(|cache| cache.get(key).cloned())
+    BUILTIN_CLASS_CACHE.with(|cell| cell.borrow().get(key).cloned())
 }
 
 fn store_builtin_class(key: &str, info: Arc<ClassInfo>) {
-    if let Ok(mut cache) = builtin_class_cache().write() {
+    BUILTIN_CLASS_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
         if cache.len() > 1024 {
             cache.clear();
         }
         cache.insert(key.to_owned(), info);
-    }
+    });
 }
 
 fn source_hint_into(param: TypeId, out: &mut String) {

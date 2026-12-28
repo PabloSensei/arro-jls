@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 
 pub type TypeId = u32;
 pub type TypeVarId = u32;
@@ -182,18 +182,45 @@ impl TypeStore {
     }
 }
 
-fn store() -> &'static RwLock<TypeStore> {
-    static STORE: OnceLock<RwLock<TypeStore>> = OnceLock::new();
-    STORE.get_or_init(|| RwLock::new(TypeStore::new()))
+thread_local! {
+    static STORE: std::cell::RefCell<TypeStore> = std::cell::RefCell::new(TypeStore::new());
+}
+
+fn with_store<R>(f: impl FnOnce(&TypeStore) -> R) -> R {
+    STORE.with(|store| f(&store.borrow()))
+}
+
+fn with_store_mut<R>(f: impl FnOnce(&mut TypeStore) -> R) -> R {
+    STORE.with(|store| f(&mut store.borrow_mut()))
+}
+
+thread_local! {
+    /// Exact raw-type erasure is enabled only while the debugger computes
+    /// static expression types; regular analysis treats empty type arguments
+    /// as unknown to avoid false diagnostics.
+    static RAW_ERASURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn raw_erasure_enabled() -> bool {
+    RAW_ERASURE.with(|flag| flag.get())
+}
+
+pub fn with_raw_erasure<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RAW_ERASURE.with(|flag| flag.set(self.0));
+        }
+    }
+    let previous = RAW_ERASURE.with(|flag| flag.replace(true));
+    let _restore = Restore(previous);
+    f()
 }
 
 /// Recreates the type arena with only the fixed prelude types. Callers must
 /// ensure no live model, cache or analysis still refers to other TypeIds.
 pub fn maybe_reset_store() {
-    let reset = store()
-        .read()
-        .map(|guard| guard.types.len() > 80_000 || guard.vars.len() > 40_000)
-        .unwrap_or(false);
+    let reset = with_store(|guard| guard.types.len() > 80_000 || guard.vars.len() > 40_000);
     if reset {
         crate::typeenv::clear_workspace_classes();
         reset_store();
@@ -203,10 +230,8 @@ pub fn maybe_reset_store() {
 static STORE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub fn reset_store() {
-    if let Ok(mut guard) = store().write() {
-        *guard = TypeStore::new();
-        STORE_GENERATION.fetch_add(1, AtomicOrdering::Relaxed);
-    }
+    STORE.with(|store| *store.borrow_mut() = TypeStore::new());
+    STORE_GENERATION.fetch_add(1, AtomicOrdering::Relaxed);
 }
 
 /// Monotonic identifier of the current type arena contents.
@@ -215,24 +240,15 @@ pub fn store_generation() -> u64 {
 }
 
 pub fn intern(ty: Ty) -> TypeId {
-    if let Ok(guard) = store().read()
-        && let Some(&id) = guard.map.get(&ty)
-    {
+    let existing = with_store(|guard| guard.map.get(&ty).copied());
+    if let Some(id) = existing {
         return id;
     }
-    if let Ok(mut guard) = store().write() {
-        guard.intern(ty)
-    } else {
-        0
-    }
+    with_store_mut(|guard| guard.intern(ty))
 }
 
 pub fn get(id: TypeId) -> Ty {
-    store()
-        .read()
-        .ok()
-        .and_then(|guard| guard.types.get(id as usize).cloned())
-        .unwrap_or(Ty::Unknown)
+    with_store(|guard| guard.types.get(id as usize).cloned()).unwrap_or(Ty::Unknown)
 }
 
 #[derive(Clone, Copy)]
@@ -367,7 +383,7 @@ pub fn intersection(types: Vec<TypeId>) -> TypeId {
 }
 
 pub fn type_var(name: &str, bounds: Vec<TypeId>) -> (TypeVarId, TypeId) {
-    if let Ok(mut guard) = store().write() {
+    with_store_mut(|guard| {
         let id = guard.vars.len() as TypeVarId;
         guard.vars.push(TypeVarData {
             name: Arc::from(name),
@@ -379,15 +395,13 @@ pub fn type_var(name: &str, bounds: Vec<TypeId>) -> (TypeVarId, TypeId) {
         });
         let ty = guard.intern(Ty::Var(id));
         (id, ty)
-    } else {
-        (0, 0)
-    }
+    })
 }
 
 /// Allocates a type variable whose bounds can reference the variable itself.
 /// Returns the variable id; call `set_var_bounds` once the bounds are parsed.
 pub fn alloc_var(name: &str) -> TypeVarId {
-    if let Ok(mut guard) = store().write() {
+    with_store_mut(|guard| {
         let id = guard.vars.len() as TypeVarId;
         guard.vars.push(TypeVarData {
             name: Arc::from(name),
@@ -398,9 +412,7 @@ pub fn alloc_var(name: &str) -> TypeVarId {
             capture_origin: None,
         });
         id
-    } else {
-        0
-    }
+    })
 }
 
 /// Allocates a type variable that represents an enclosing class type
@@ -408,7 +420,7 @@ pub fn alloc_var(name: &str) -> TypeVarId {
 /// bounds for erasure but are never treated as a concrete type for call or
 /// assignment checks because the owner's type arguments are not attached.
 pub fn alloc_enclosing_var(name: &str) -> TypeVarId {
-    if let Ok(mut guard) = store().write() {
+    with_store_mut(|guard| {
         let id = guard.vars.len() as TypeVarId;
         guard.vars.push(TypeVarData {
             name: Arc::from(name),
@@ -419,9 +431,7 @@ pub fn alloc_enclosing_var(name: &str) -> TypeVarId {
             capture_origin: None,
         });
         id
-    } else {
-        0
-    }
+    })
 }
 
 pub fn var_type(id: TypeVarId) -> TypeId {
@@ -429,34 +439,30 @@ pub fn var_type(id: TypeVarId) -> TypeId {
 }
 
 pub fn set_var_bounds(id: TypeVarId, bounds: Vec<TypeId>) {
-    if let Ok(mut guard) = store().write()
-        && let Some(data) = guard.vars.get_mut(id as usize)
-    {
-        data.bounds = bounds;
-    }
+    with_store_mut(|guard| {
+        if let Some(data) = guard.vars.get_mut(id as usize) {
+            data.bounds = bounds;
+        }
+    });
 }
 
 pub fn set_var_lower(id: TypeVarId, lower: Vec<TypeId>) {
-    if let Ok(mut guard) = store().write()
-        && let Some(data) = guard.vars.get_mut(id as usize)
-    {
-        data.lower = lower;
-    }
+    with_store_mut(|guard| {
+        if let Some(data) = guard.vars.get_mut(id as usize) {
+            data.lower = lower;
+        }
+    });
 }
 
 pub fn var_data(id: TypeVarId) -> TypeVarData {
-    store()
-        .read()
-        .ok()
-        .and_then(|guard| guard.vars.get(id as usize).cloned())
-        .unwrap_or(TypeVarData {
-            name: Arc::from("?"),
-            bounds: Vec::new(),
-            lower: Vec::new(),
-            is_inference: false,
-            from_enclosing: false,
-            capture_origin: None,
-        })
+    with_store(|guard| guard.vars.get(id as usize).cloned()).unwrap_or(TypeVarData {
+        name: Arc::from("?"),
+        bounds: Vec::new(),
+        lower: Vec::new(),
+        is_inference: false,
+        from_enclosing: false,
+        capture_origin: None,
+    })
 }
 
 pub fn var_name(id: TypeVarId) -> Arc<str> {
@@ -472,11 +478,11 @@ pub fn var_lower(id: TypeVarId) -> Vec<TypeId> {
 }
 
 pub fn set_var_capture_origin(id: TypeVarId, origin: TypeId) {
-    if let Ok(mut guard) = store().write()
-        && let Some(data) = guard.vars.get_mut(id as usize)
-    {
-        data.capture_origin = Some(origin);
-    }
+    with_store_mut(|guard| {
+        if let Some(data) = guard.vars.get_mut(id as usize) {
+            data.capture_origin = Some(origin);
+        }
+    });
 }
 
 pub fn var_capture_origin(id: TypeVarId) -> Option<TypeId> {
@@ -494,7 +500,7 @@ pub fn is_enclosing_var(id: TypeVarId) -> bool {
 /// Creates a fresh inference variable with initial upper bounds (declared
 /// type parameter bounds, with class type arguments substituted).
 pub fn new_inference_var(name: &str, upper_bounds: Vec<TypeId>) -> TypeVarId {
-    if let Ok(mut guard) = store().write() {
+    with_store_mut(|guard| {
         let id = guard.vars.len() as TypeVarId;
         guard.vars.push(TypeVarData {
             name: Arc::from(name),
@@ -505,35 +511,35 @@ pub fn new_inference_var(name: &str, upper_bounds: Vec<TypeId>) -> TypeVarId {
             capture_origin: None,
         });
         id
-    } else {
-        0
-    }
+    })
 }
 
 pub fn add_lower_bound(id: TypeVarId, ty: TypeId) {
     if !is_inference_var(id) {
         return;
     }
-    if let Ok(mut guard) = store().write()
-        && let Some(data) = guard.vars.get_mut(id as usize)
-        && !data.lower.contains(&ty)
-        && data.lower.len() < 32
-    {
-        data.lower.push(ty);
-    }
+    with_store_mut(|guard| {
+        if let Some(data) = guard.vars.get_mut(id as usize)
+            && !data.lower.contains(&ty)
+            && data.lower.len() < 32
+        {
+            data.lower.push(ty);
+        }
+    });
 }
 
 pub fn add_upper_bound(id: TypeVarId, ty: TypeId) {
     if !is_inference_var(id) {
         return;
     }
-    if let Ok(mut guard) = store().write()
-        && let Some(data) = guard.vars.get_mut(id as usize)
-        && !data.bounds.contains(&ty)
-        && data.bounds.len() < 32
-    {
-        data.bounds.push(ty);
-    }
+    with_store_mut(|guard| {
+        if let Some(data) = guard.vars.get_mut(id as usize)
+            && !data.bounds.contains(&ty)
+            && data.bounds.len() < 32
+        {
+            data.bounds.push(ty);
+        }
+    });
 }
 
 /// Substitutes `subst` into the upper and lower bounds of the listed
@@ -566,22 +572,22 @@ pub fn rewrite_var_bounds(ids: &[TypeVarId], subst: &Subst) {
             Some((id, bounds, lower))
         })
         .collect();
-    if let Ok(mut guard) = store().write() {
+    with_store_mut(|guard| {
         for (id, bounds, lower) in updates {
             if let Some(data) = guard.vars.get_mut(id as usize) {
                 data.bounds = bounds;
                 data.lower = lower;
             }
         }
-    }
+    });
 }
 
 pub fn replace_var_bounds(id: TypeVarId, upper: Vec<TypeId>) {
-    if let Ok(mut guard) = store().write()
-        && let Some(data) = guard.vars.get_mut(id as usize)
-    {
-        data.bounds = upper;
-    }
+    with_store_mut(|guard| {
+        if let Some(data) = guard.vars.get_mut(id as usize) {
+            data.bounds = upper;
+        }
+    });
 }
 
 pub fn capture_type(id: TypeId) -> TypeId {
@@ -1417,5 +1423,20 @@ mod tests {
         assert!(Prim::Int.widens_to(Prim::Long));
         assert!(!Prim::Long.widens_to(Prim::Int));
         assert!(Prim::Char.widens_to(Prim::Int));
+    }
+
+    #[test]
+    fn worker_type_store_is_isolated_and_resettable() {
+        let main_type = class("MainStoreOnly", vec![string_type()]);
+        assert_eq!(render(main_type), "MainStoreOnly<String>");
+        let handle = std::thread::spawn(|| {
+            let worker_type = class("WorkerStoreOnly", vec![string_type()]);
+            assert_eq!(render(worker_type), "WorkerStoreOnly<String>");
+            assert!(get(worker_type) != Ty::Unknown);
+            reset_store();
+            assert_eq!(get(worker_type), Ty::Unknown);
+        });
+        handle.join().unwrap();
+        assert_eq!(render(main_type), "MainStoreOnly<String>");
     }
 }

@@ -292,7 +292,7 @@ class Child extends Base implements Greeter {
             .find(|stub| stub.name == "value")
             .unwrap();
         assert!(value.text.contains("@Override"), "{}", value.text);
-        assert!(value.text.contains("public abstract int value(int x)") == false);
+        assert!(!value.text.contains("public abstract int value(int x)"));
         assert!(
             value.text.contains("public int value(int x)"),
             "{}",
