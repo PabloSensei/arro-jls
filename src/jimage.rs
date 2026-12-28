@@ -26,7 +26,7 @@ struct Entry {
     offset: u64,
     size: usize,
     compressed_size: usize,
-    module: String,
+    module: u32,
 }
 
 pub struct JImage {
@@ -34,6 +34,7 @@ pub struct JImage {
     data_offset: u64,
     entries: HashMap<String, Entry>,
     strings: Vec<u8>,
+    modules: Vec<String>,
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -117,6 +118,8 @@ impl JImage {
         file.read_exact(&mut strings).ok()?;
 
         let mut entries = HashMap::new();
+        let mut modules: Vec<String> = Vec::new();
+        let mut module_ids: HashMap<String, u32> = HashMap::new();
         for index in 0..table_length {
             let Some(location_offset) =
                 read_u32_le(&offset_bytes, index * 4).map(|value| value as usize)
@@ -139,6 +142,24 @@ impl JImage {
             if extension != "class" {
                 continue;
             }
+            let module_offset = attributes[ATTRIBUTE_MODULE] as usize;
+            let module_id = if module_offset != 0 && module_offset < strings_size {
+                match read_string(&strings, module_offset) {
+                    Some(module) if !module.is_empty() => {
+                        if let Some(id) = module_ids.get(module) {
+                            *id
+                        } else {
+                            let id = modules.len() as u32;
+                            modules.push(module.to_owned());
+                            module_ids.insert(module.to_owned(), id);
+                            id
+                        }
+                    }
+                    _ => u32::MAX,
+                }
+            } else {
+                u32::MAX
+            };
             let base_offset = attributes[ATTRIBUTE_BASE] as usize;
             if base_offset >= strings_size {
                 continue;
@@ -171,21 +192,13 @@ impl JImage {
             if compressed_size == 0 && offset >= file_len {
                 continue;
             }
-            let module_offset = attributes[ATTRIBUTE_MODULE] as usize;
-            let module = if module_offset != 0 && module_offset < strings_size {
-                read_string(&strings, module_offset)
-                    .unwrap_or("")
-                    .to_owned()
-            } else {
-                String::new()
-            };
             entries.insert(
                 entry_name,
                 Entry {
                     offset,
                     size,
                     compressed_size,
-                    module,
+                    module: module_id,
                 },
             );
         }
@@ -197,6 +210,7 @@ impl JImage {
             data_offset: data_start as u64,
             entries,
             strings,
+            modules,
         })
     }
 
@@ -211,7 +225,16 @@ impl JImage {
     pub fn class_module(&self, internal_path: &str) -> Option<&str> {
         self.entries
             .get(internal_path)
-            .map(|entry| entry.module.as_str())
+            .and_then(|entry| self.modules.get(entry.module as usize))
+            .map(String::as_str)
+    }
+
+    pub fn module_names(&self) -> impl Iterator<Item = &str> {
+        self.modules.iter().map(String::as_str)
+    }
+
+    pub fn has_module(&self, name: &str) -> bool {
+        self.modules.iter().any(|module| module == name)
     }
 
     pub fn read_class(&self, internal_path: &str) -> Option<Vec<u8>> {
@@ -432,6 +455,87 @@ fn decompress_string_sharing(payload: &[u8], strings: &[u8]) -> Option<Vec<u8>> 
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    fn attribute(kind: usize, value: u64) -> Vec<u8> {
+        if value == 0 {
+            return Vec::new();
+        }
+        let raw = value.to_be_bytes();
+        let start = raw.iter().position(|byte| *byte != 0).unwrap_or(7);
+        let bytes = &raw[start..];
+        let mut out = vec![((kind as u8) << 3) | (bytes.len() as u8 - 1)];
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    fn intern(strings: &mut Vec<u8>, offsets: &mut HashMap<String, usize>, text: &str) -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+        if let Some(offset) = offsets.get(text) {
+            return *offset;
+        }
+        let offset = strings.len();
+        strings.extend_from_slice(text.as_bytes());
+        strings.push(0);
+        offsets.insert(text.to_owned(), offset);
+        offset
+    }
+
+    /// Builds an uncompressed synthetic jimage from `(module, entry, bytes)`
+    /// triples, where `entry` is a class path such as `java/lang/Foo.class`.
+    pub(crate) fn build_test_image(entries: &[(&str, &str, &[u8])]) -> Vec<u8> {
+        let mut strings = vec![0u8];
+        let mut offsets: HashMap<String, usize> = HashMap::new();
+        let mut locations = vec![0u8];
+        let mut location_offsets = Vec::with_capacity(entries.len());
+        let mut data = Vec::new();
+        for (module, entry, bytes) in entries {
+            let (parent, file) = match entry.rsplit_once('/') {
+                Some((parent, file)) => (parent, file),
+                None => ("", *entry),
+            };
+            let base = file.strip_suffix(".class").unwrap_or(file);
+            let module_offset = intern(&mut strings, &mut offsets, module);
+            let parent_offset = intern(&mut strings, &mut offsets, parent);
+            let base_offset = intern(&mut strings, &mut offsets, base);
+            let extension_offset = intern(&mut strings, &mut offsets, "class");
+            let data_offset = data.len();
+            data.extend_from_slice(bytes);
+            location_offsets.push(locations.len() as u32);
+            locations.extend(attribute(ATTRIBUTE_MODULE, module_offset as u64));
+            locations.extend(attribute(ATTRIBUTE_PARENT, parent_offset as u64));
+            locations.extend(attribute(ATTRIBUTE_BASE, base_offset as u64));
+            locations.extend(attribute(ATTRIBUTE_EXTENSION, extension_offset as u64));
+            locations.extend(attribute(ATTRIBUTE_OFFSET, data_offset as u64));
+            locations.extend(attribute(ATTRIBUTE_UNCOMPRESSED, bytes.len() as u64));
+            locations.push(0);
+        }
+        let table_length = entries.len() as u32;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&JIMAGE_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&table_length.to_le_bytes());
+        bytes.extend_from_slice(&(locations.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        for _ in 0..table_length {
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+        }
+        for offset in location_offsets {
+            bytes.extend_from_slice(&offset.to_le_bytes());
+        }
+        bytes.extend_from_slice(&locations);
+        bytes.extend_from_slice(&strings);
+        bytes.extend_from_slice(&data);
+        bytes
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -560,11 +664,39 @@ mod tests {
     }
 
     #[test]
+    fn lists_module_names_from_jimage() {
+        let bytes = test_support::build_test_image(&[
+            ("java.base", "java/lang/Object.class", b"ABCD"),
+            ("java.se", "module-info.class", b"ABCD"),
+            ("java.sql", "java/sql/Connection.class", b"ABCD"),
+            ("jdk.zipfs", "jdk/nio/zipfs/ZipFileSystem.class", b"ABCD"),
+        ]);
+        let path = temp_path();
+        std::fs::write(&path, bytes).unwrap();
+        let image = JImage::open(&path).expect("jimage");
+        let mut modules: Vec<&str> = image.module_names().collect();
+        modules.sort();
+        assert_eq!(
+            modules,
+            vec!["java.base", "java.se", "java.sql", "jdk.zipfs"]
+        );
+        assert!(image.has_module("java.sql"));
+        assert!(!image.has_module("java.desktop"));
+        assert_eq!(
+            image.class_module("java/lang/Object.class"),
+            Some("java.base")
+        );
+        assert_eq!(image.class_module("module-info.class"), None);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn reads_real_jimage_when_test_jdk_is_configured() {
         let Some(jdk) = std::env::var_os("ARRO_JLS_TEST_JDK") else {
             return;
         };
-        let modules = PathBuf::from(jdk).join("lib").join("modules");
+        let jdk = PathBuf::from(jdk);
+        let modules = jdk.join("lib").join("modules");
         if !modules.is_file() {
             return;
         }
@@ -573,5 +705,16 @@ mod tests {
         let bytes = image.read_class("java/lang/Object.class").expect("Object");
         assert!(bytes.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE]));
         assert!(image.class_names().count() > 1_000);
+        if let Ok(release) = std::fs::read_to_string(jdk.join("release"))
+            && let Some(modules) = release
+                .lines()
+                .find_map(|line| line.strip_prefix("MODULES="))
+        {
+            let mut expected: Vec<&str> = modules.trim_matches('"').split_whitespace().collect();
+            let mut actual: Vec<&str> = image.module_names().collect();
+            expected.sort();
+            actual.sort();
+            assert_eq!(actual, expected);
+        }
     }
 }

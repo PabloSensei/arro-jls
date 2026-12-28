@@ -619,6 +619,10 @@ final class Collections {
     public static <T extends Comparable<? super T>> T max(Collection<? extends T> coll) { return null; }
     public static <T extends Comparable<? super T>> T min(Collection<? extends T> coll) { return null; }
 }
+"#;
+
+const JAVA_UTIL_FUNCTION_SOURCE: &str = r#"
+package java.util.function;
 
 interface BiConsumer<T, U> {
     void accept(T t, U u);
@@ -754,6 +758,7 @@ impl BuiltinIndex {
             JAVA_LANG_SOURCE,
             JAVA_IO_SOURCE,
             JAVA_UTIL_SOURCE,
+            JAVA_UTIL_FUNCTION_SOURCE,
             JAVA_UTIL_STREAM_SOURCE,
             JAVA_LANG_ANNOTATION_SOURCE,
             JAVA_LANG_REFLECT_SOURCE,
@@ -1188,6 +1193,75 @@ fn list_jmods(dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
+fn ensure_jmod_paths(state: &mut ExternalState) {
+    if state.jmod_paths.is_none() {
+        state.jmod_paths = state.jmods_dir.as_ref().map(|dir| list_jmods(dir));
+    }
+}
+
+/// All archive containers (regular jars, JDK 8 rt.jar, JDK 9+ jmods) in the
+/// order they are searched. The jimage is handled separately as a lazy image.
+fn external_archive_paths(state: &mut ExternalState) -> Vec<PathBuf> {
+    ensure_jmod_paths(state);
+    let jmod_count = state.jmod_paths.as_ref().map_or(0, Vec::len);
+    let mut paths = Vec::with_capacity(state.jars.len() + state.rt_jars.len() + jmod_count);
+    paths.extend(state.jars.iter().cloned());
+    paths.extend(state.rt_jars.iter().cloned());
+    if let Some(jmod_paths) = &state.jmod_paths {
+        paths.extend(jmod_paths.iter().cloned());
+    }
+    paths
+}
+
+fn jdk_module_names(state: &mut ExternalState, prefix: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(dir) = &state.jmods_dir
+        && let Ok(entries) = fs::read_dir(dir)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jmod"))
+                && let Some(stem) = path.file_stem().and_then(|stem| stem.to_str())
+            {
+                names.push(stem.to_owned());
+            }
+        }
+    }
+    if state.modules_image.is_some() {
+        ensure_jimage_loaded(state);
+        if let Some(image) = state.jimage.as_ref() {
+            names.extend(image.module_names().map(str::to_owned));
+        }
+    }
+    names.retain(|name| name.starts_with(prefix));
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn jdk_module_origin(state: &mut ExternalState, name: &str) -> Option<PathBuf> {
+    if let Some(dir) = &state.jmods_dir {
+        let path = dir.join(format!("{name}.jmod"));
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if state.modules_image.is_some() {
+        ensure_jimage_loaded(state);
+        if state
+            .jimage
+            .as_ref()
+            .is_some_and(|image| image.has_module(name))
+        {
+            return state.modules_image.clone();
+        }
+    }
+    None
+}
+
 fn fqn_class_candidates(fqn: &str) -> Vec<String> {
     let standard = format!("{}.class", fqn.replace('.', "/"));
     let mut candidates = vec![standard.clone()];
@@ -1214,13 +1288,7 @@ fn ensure_package_archives(state: &mut ExternalState) {
         return;
     }
     let mut index: HashMap<String, Vec<PathBuf>> = HashMap::new();
-    let archives: Vec<PathBuf> = state
-        .jars
-        .iter()
-        .chain(state.rt_jars.iter())
-        .cloned()
-        .collect();
-    for archive_path in archives {
+    for archive_path in external_archive_paths(state) {
         ensure_archive_loaded(state, &archive_path);
         if let Some(archive) = state.archives.get(&archive_path) {
             for entry in archive.class_names() {
@@ -1228,25 +1296,6 @@ fn ensure_package_archives(state: &mut ExternalState) {
                     let list = index.entry(package.to_owned()).or_default();
                     if list.last() != Some(&archive_path) {
                         list.push(archive_path.clone());
-                    }
-                }
-            }
-        }
-    }
-    if state.jmods_dir.is_some() {
-        if state.jmod_paths.is_none() {
-            state.jmod_paths = state.jmods_dir.as_ref().map(|dir| list_jmods(dir));
-        }
-        let jmod_paths = state.jmod_paths.clone().unwrap_or_default();
-        for jmod_path in jmod_paths {
-            ensure_archive_loaded(state, &jmod_path);
-            if let Some(archive) = state.archives.get(&jmod_path) {
-                for entry in archive.class_names() {
-                    if let Some((package, _)) = entry.rsplit_once('/') {
-                        let list = index.entry(package.to_owned()).or_default();
-                        if list.last() != Some(&jmod_path) {
-                            list.push(jmod_path.clone());
-                        }
                     }
                 }
             }
@@ -1435,13 +1484,7 @@ fn build_simple_index_locked(state: &mut ExternalState) {
     for dir in state.class_dirs.clone() {
         scan_class_dir(&dir, &dir, 0, &mut index);
     }
-    let archives: Vec<PathBuf> = state
-        .jars
-        .iter()
-        .chain(state.rt_jars.iter())
-        .cloned()
-        .collect();
-    for archive_path in archives {
+    for archive_path in external_archive_paths(state) {
         ensure_archive_loaded(state, &archive_path);
         if let Some(archive) = state.archives.get(&archive_path) {
             for entry in archive.class_names() {
@@ -1453,27 +1496,6 @@ fn build_simple_index_locked(state: &mut ExternalState) {
                         entry: entry.to_owned(),
                     },
                 );
-            }
-        }
-    }
-    if state.jmods_dir.is_some() {
-        if state.jmod_paths.is_none() {
-            state.jmod_paths = state.jmods_dir.as_ref().map(|dir| list_jmods(dir));
-        }
-        let jmod_paths = state.jmod_paths.clone().unwrap_or_default();
-        for jmod_path in jmod_paths {
-            ensure_archive_loaded(state, &jmod_path);
-            if let Some(archive) = state.archives.get(&jmod_path) {
-                for entry in archive.class_names() {
-                    insert_class_index(
-                        &mut index,
-                        entry,
-                        ClassLocation::Archive {
-                            archive: jmod_path.clone(),
-                            entry: entry.to_owned(),
-                        },
-                    );
-                }
             }
         }
     }
@@ -1507,36 +1529,28 @@ fn find_simple_locked(state: &mut ExternalState, simple: &str) -> Option<Arc<Bui
     Some(ty)
 }
 
-/// JDK module names available from the configured JDK (jmods directory).
+/// JDK module names available from the configured JDK (jmods directory or
+/// the jimage of `lib/modules`). Empty for JDK 8 and when no JDK is found.
 pub fn module_names(prefix: &str) -> Vec<String> {
     let index = builtins();
-    let Ok(state) = index.external.read() else {
+    let Ok(mut state) = index.external.write() else {
         return Vec::new();
     };
-    let Some(dir) = &state.jmods_dir else {
+    if state.is_empty() {
         return Vec::new();
-    };
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = entries
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            name.strip_suffix(".jmod").map(str::to_owned)
-        })
-        .filter(|name| name.starts_with(prefix))
-        .collect();
-    names.sort();
-    names
+    }
+    jdk_module_names(&mut state, prefix)
 }
 
-/// The jmod file of a JDK module, when the configured JDK provides it.
+/// The archive/container holding a JDK module: its jmod file when the JDK has
+/// `jmods`, the `lib/modules` image otherwise. None for JDK 8 or no JDK.
 pub fn module_origin(name: &str) -> Option<PathBuf> {
     let index = builtins();
-    let state = index.external.read().ok()?;
-    let path = state.jmods_dir.as_ref()?.join(format!("{name}.jmod"));
-    path.is_file().then_some(path)
+    let mut state = index.external.write().ok()?;
+    if state.is_empty() {
+        return None;
+    }
+    jdk_module_origin(&mut state, name)
 }
 
 pub fn generic_type_names() -> Vec<String> {
@@ -1554,13 +1568,7 @@ pub fn external_import_candidates(prefix: &str, limit: usize) -> Vec<(String, Sy
     }
     let mut seen = HashSet::new();
     let mut result = Vec::new();
-    let archives: Vec<PathBuf> = state
-        .jars
-        .iter()
-        .chain(state.rt_jars.iter())
-        .cloned()
-        .collect();
-    for archive_path in archives {
+    for archive_path in external_archive_paths(&mut state) {
         ensure_archive_loaded(&mut state, &archive_path);
         if let Some(archive) = state.archives.get(&archive_path) {
             for entry in archive.class_names() {
@@ -1571,25 +1579,6 @@ pub fn external_import_candidates(prefix: &str, limit: usize) -> Vec<(String, Sy
         }
         if result.len() >= limit {
             break;
-        }
-    }
-    if result.len() < limit && state.jmods_dir.is_some() {
-        if state.jmod_paths.is_none() {
-            state.jmod_paths = state.jmods_dir.as_ref().map(|dir| list_jmods(dir));
-        }
-        let jmod_paths = state.jmod_paths.clone().unwrap_or_default();
-        for jmod_path in jmod_paths {
-            ensure_archive_loaded(&mut state, &jmod_path);
-            if let Some(archive) = state.archives.get(&jmod_path) {
-                for entry in archive.class_names() {
-                    if push_external_type(&mut result, &mut seen, entry, prefix, limit) {
-                        break;
-                    }
-                }
-            }
-            if result.len() >= limit {
-                break;
-            }
         }
     }
     if result.len() < limit && state.modules_image.is_some() {
@@ -1704,6 +1693,86 @@ pub struct ExternalOrigin {
     pub entry: String,
     pub kind: ExternalKind,
     pub module: Option<String>,
+}
+
+/// Entry names to try in a source archive for a class source file.
+pub fn source_candidates(module: Option<&str>, relative: &str) -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Some(module) = module.filter(|module| !module.is_empty()) {
+        candidates.push(format!("{module}/{relative}"));
+    }
+    candidates.push(relative.to_owned());
+    candidates
+}
+
+impl ExternalOrigin {
+    /// The source path relative to a source archive, e.g. `java/lang/String.java`.
+    pub fn source_relative(&self) -> Option<String> {
+        let class_stem = self.entry.strip_suffix(".class")?;
+        let outer = class_stem.split('$').next()?;
+        Some(format!("{outer}.java"))
+    }
+
+    /// The JDK `src.zip` or sibling `-sources.jar` for this external class.
+    pub fn source_archive(&self) -> Option<(PathBuf, Option<String>)> {
+        match self.kind {
+            ExternalKind::Jar => {
+                let file_name = self.archive.file_name()?.to_str()?;
+                let stem = file_name.strip_suffix(".jar")?;
+                let candidate = self.archive.with_file_name(format!("{stem}-sources.jar"));
+                candidate.is_file().then_some((candidate, None))
+            }
+            ExternalKind::Jmod => {
+                let jdk = self.archive.parent()?.parent()?;
+                let candidate = jdk.join("lib").join("src.zip");
+                candidate
+                    .is_file()
+                    .then(|| (candidate, self.module.clone()))
+            }
+            ExternalKind::JImage => {
+                let lib = self.archive.parent()?;
+                let candidate = lib.join("src.zip");
+                candidate
+                    .is_file()
+                    .then(|| (candidate, self.module.clone()))
+            }
+        }
+    }
+
+    /// The source archive and the candidate entry paths inside it.
+    pub fn source_location(&self) -> Option<(PathBuf, Vec<String>)> {
+        let (archive, module) = self.source_archive()?;
+        let relative = self.source_relative()?;
+        Some((archive, source_candidates(module.as_deref(), &relative)))
+    }
+
+    /// Reads this class file from its jar, jmod or jimage container.
+    pub fn class_bytes(&self) -> Option<Vec<u8>> {
+        match self.kind {
+            ExternalKind::JImage => {
+                let image = JImage::open(&self.archive)?;
+                let entry = self.entry.trim_start_matches('/');
+                image
+                    .read_class(entry)
+                    .or_else(|| image.read_class(&format!("/{entry}")))
+            }
+            ExternalKind::Jar | ExternalKind::Jmod => {
+                let archive = Archive::open_all(&self.archive)?;
+                let entry = self.entry.trim_start_matches('/').to_owned();
+                let stripped = entry.strip_prefix("classes/").unwrap_or(&entry).to_owned();
+                for candidate in [
+                    entry.clone(),
+                    format!("classes/{stripped}"),
+                    stripped.clone(),
+                ] {
+                    if let Some(bytes) = archive.read_entry(&candidate) {
+                        return Some(bytes);
+                    }
+                }
+                archive.read_class(&stripped)
+            }
+        }
+    }
 }
 
 /// Returns the archive/container and entry holding an external class, if it is
@@ -1829,6 +1898,98 @@ mod tests {
                 .any(|member| member.name == "max")
         );
         assert!(index.find_fqn("java.lang.Math").is_some());
+    }
+
+    #[test]
+    fn lists_modules_from_jimage_and_handles_legacy_or_missing_jdk() {
+        let path = std::env::temp_dir().join(format!(
+            "arro-jls-builtins-modules-{}.jimage",
+            std::process::id()
+        ));
+        let bytes = crate::jimage::test_support::build_test_image(&[
+            ("java.base", "java/lang/Object.class", b"ABCD"),
+            ("java.se", "module-info.class", b"ABCD"),
+            ("java.sql", "java/sql/Connection.class", b"ABCD"),
+        ]);
+        fs::write(&path, bytes).unwrap();
+
+        let mut image = ExternalState {
+            modules_image: Some(path.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            jdk_module_names(&mut image, "java."),
+            vec!["java.base", "java.se", "java.sql"]
+        );
+        assert_eq!(
+            jdk_module_names(&mut image, "java.s"),
+            vec!["java.se", "java.sql"]
+        );
+        assert_eq!(
+            jdk_module_origin(&mut image, "java.sql"),
+            Some(path.clone())
+        );
+        assert_eq!(jdk_module_origin(&mut image, "jdk.compiler"), None);
+
+        let mut legacy = ExternalState {
+            rt_jars: vec![PathBuf::from("rt.jar")],
+            ..Default::default()
+        };
+        assert!(jdk_module_names(&mut legacy, "").is_empty());
+        assert_eq!(jdk_module_origin(&mut legacy, "java.base"), None);
+
+        let mut empty = ExternalState::default();
+        assert!(jdk_module_names(&mut empty, "").is_empty());
+        assert_eq!(jdk_module_origin(&mut empty, "java.base"), None);
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn external_origin_finds_sources_for_jimage_and_jmod() {
+        let root =
+            std::env::temp_dir().join(format!("arro-jls-builtins-sources-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let lib = root.join("lib");
+        let jmods = root.join("jmods");
+        fs::create_dir_all(&lib).unwrap();
+        fs::create_dir_all(&jmods).unwrap();
+        let modules = lib.join("modules");
+        let src_zip = lib.join("src.zip");
+        let jmod = jmods.join("java.base.jmod");
+        fs::write(&modules, b"modules").unwrap();
+        fs::write(&src_zip, b"zip").unwrap();
+        fs::write(&jmod, b"jmod").unwrap();
+
+        let jimage = ExternalOrigin {
+            archive: modules.clone(),
+            entry: "java/lang/String.class".to_owned(),
+            kind: ExternalKind::JImage,
+            module: Some("java.base".to_owned()),
+        };
+        assert_eq!(
+            jimage.source_archive(),
+            Some((src_zip.clone(), Some("java.base".to_owned())))
+        );
+        assert_eq!(
+            jimage.source_location(),
+            Some((
+                src_zip.clone(),
+                vec![
+                    "java.base/java/lang/String.java".to_owned(),
+                    "java/lang/String.java".to_owned()
+                ]
+            ))
+        );
+
+        let jmod = ExternalOrigin {
+            archive: jmod,
+            entry: "java/lang/String.class".to_owned(),
+            kind: ExternalKind::Jmod,
+            module: Some("java.base".to_owned()),
+        };
+        assert_eq!(jmod.source_archive(), jimage.source_archive());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

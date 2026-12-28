@@ -203,6 +203,39 @@ fn project_dir(name: &str) -> PathBuf {
     root
 }
 
+fn explicit_modular_jdk_available() -> bool {
+    for key in [
+        "ARRO_JLS_JDK_HOME",
+        "JAVA_HOME",
+        "IDE_JAVA_HOME",
+        "JDK_HOME",
+    ] {
+        let Ok(home) = std::env::var(key) else {
+            continue;
+        };
+        if home.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(home);
+        if path.join("lib/modules").is_file()
+            || path.join("jre/lib/modules").is_file()
+            || path.join("jmods").is_dir()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// A fake JDK root that stops JDK discovery at this candidate, so tests of
+/// the embedded builtin index are not affected by an installed ambient JDK.
+fn builtin_only_jdk(root: &Path) -> String {
+    let jdk = root.join("builtin-only-jdk");
+    std::fs::create_dir_all(jdk.join("lib")).unwrap();
+    std::fs::write(jdk.join("lib/modules"), b"not a jimage").unwrap();
+    jdk.to_string_lossy().into_owned()
+}
+
 fn filter_reported_diagnostics(mut diagnostics: Value) -> Value {
     if let Some(items) = diagnostics.as_array_mut() {
         items.retain(|item| {
@@ -475,7 +508,8 @@ fn scoped_navigation_hover_and_member_completion() {
     let main_uri = file_uri(&main_path);
     let other_uri = file_uri(&other_path);
 
-    let mut client = Client::start();
+    let builtin_jdk = builtin_only_jdk(&root);
+    let mut client = Client::start_with_env(&[("ARRO_JLS_JDK_HOME", &builtin_jdk)]);
     client.initialize(&root);
     assert_eq!(client.open(&main_uri, &main_text), json!([]));
 
@@ -2240,6 +2274,80 @@ fn build_test_zip(entries: &[(&str, &[u8])], prefix: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&(central.len() as u32).to_le_bytes());
     out.extend_from_slice(&cd_offset.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn test_jimage_attribute(kind: usize, value: u64) -> Vec<u8> {
+    if value == 0 {
+        return Vec::new();
+    }
+    let raw = value.to_be_bytes();
+    let start = raw.iter().position(|byte| *byte != 0).unwrap_or(7);
+    let bytes = &raw[start..];
+    let mut out = vec![((kind as u8) << 3) | (bytes.len() as u8 - 1)];
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn build_test_jimage(entries: &[(&str, &str, &[u8])]) -> Vec<u8> {
+    let mut strings = vec![0u8];
+    let mut offsets: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut intern = |text: &str| -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+        if let Some(offset) = offsets.get(text) {
+            return *offset;
+        }
+        let offset = strings.len();
+        strings.extend_from_slice(text.as_bytes());
+        strings.push(0);
+        offsets.insert(text.to_owned(), offset);
+        offset
+    };
+    let mut locations = vec![0u8];
+    let mut location_offsets = Vec::with_capacity(entries.len());
+    let mut data = Vec::new();
+    for (module, entry, bytes) in entries {
+        let (parent, file) = match entry.rsplit_once('/') {
+            Some((parent, file)) => (parent, file),
+            None => ("", *entry),
+        };
+        let base = file.strip_suffix(".class").unwrap_or(file);
+        let module_offset = intern(module);
+        let parent_offset = intern(parent);
+        let base_offset = intern(base);
+        let extension_offset = intern("class");
+        let data_offset = data.len();
+        data.extend_from_slice(bytes);
+        location_offsets.push(locations.len() as u32);
+        // ATTRIBUTE_MODULE=1, PARENT=2, BASE=3, EXTENSION=4, OFFSET=5, UNCOMPRESSED=7.
+        locations.extend(test_jimage_attribute(1, module_offset as u64));
+        locations.extend(test_jimage_attribute(2, parent_offset as u64));
+        locations.extend(test_jimage_attribute(3, base_offset as u64));
+        locations.extend(test_jimage_attribute(4, extension_offset as u64));
+        locations.extend(test_jimage_attribute(5, data_offset as u64));
+        locations.extend(test_jimage_attribute(7, bytes.len() as u64));
+        locations.push(0);
+    }
+    let table_length = entries.len() as u32;
+    let mut out = Vec::new();
+    out.extend_from_slice(&0xCAFE_DADAu32.to_le_bytes());
+    out.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&table_length.to_le_bytes());
+    out.extend_from_slice(&(locations.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+    for _ in 0..table_length {
+        out.extend_from_slice(&0u32.to_le_bytes());
+    }
+    for offset in location_offsets {
+        out.extend_from_slice(&offset.to_le_bytes());
+    }
+    out.extend_from_slice(&locations);
+    out.extend_from_slice(&strings);
+    out.extend_from_slice(&data);
     out
 }
 
@@ -4072,7 +4180,8 @@ fn streams_annotations_and_chain_type_inference() {
     let path = root.join("Streams.java");
     std::fs::write(&path, text).unwrap();
     let uri = file_uri(&path);
-    let mut client = Client::start();
+    let builtin_jdk = builtin_only_jdk(&root);
+    let mut client = Client::start_with_env(&[("ARRO_JLS_JDK_HOME", &builtin_jdk)]);
     client.initialize(&root);
     assert_eq!(client.open(&uri, text), json!([]));
 
@@ -6937,6 +7046,14 @@ fn module_info_and_module_import_completion_and_navigation() {
     client.initialize(&root);
     let diagnostics = client.open(&module_uri, module_source);
     assert_eq!(diagnostics, json!([]), "module-info must be error free");
+    if !explicit_modular_jdk_available() {
+        eprintln!(
+            "module_info test skipped: no modular JDK configured (set JAVA_HOME or ARRO_JLS_JDK_HOME)"
+        );
+        client.close_document(&module_uri);
+        client.shutdown();
+        return;
+    }
 
     let complete = |client: &mut Client, needle: &str| -> Vec<String> {
         let needle_pos = module_source.find(needle).unwrap() + needle.len();
@@ -6973,7 +7090,7 @@ fn module_info_and_module_import_completion_and_navigation() {
     assert!(
         definition[0]["uri"]
             .as_str()
-            .is_some_and(|uri| uri.ends_with(".jmod")),
+            .is_some_and(|uri| uri.ends_with(".jmod") || uri.ends_with("/modules")),
         "{definition:?}"
     );
 
@@ -6998,6 +7115,196 @@ fn module_info_and_module_import_completion_and_navigation() {
     assert!(labels.contains(&"java.sql"), "{labels:?}");
     client.close_document(&module_uri);
     client.close_document(&uses_uri);
+    client.shutdown();
+}
+
+#[test]
+fn fake_jimage_jdk_resolves_modules_types_and_outlines() {
+    let root = project_dir("fake-jimage-jdk");
+    let fake_jdk = root.join("fake-jdk");
+    std::fs::create_dir_all(fake_jdk.join("lib")).unwrap();
+    let date_class = build_test_class(
+        "java/time/FakeDate",
+        None,
+        "java/lang/Object",
+        &[],
+        &[
+            ("<init>", "()V", None, &[], 0x0001),
+            ("now", "()Ljava/time/FakeDate;", None, &[], 0x0009),
+            ("getYear", "()I", None, &[], 0x0001),
+            (
+                "plusYears",
+                "(J)Ljava/time/FakeDate;",
+                None,
+                &["years"],
+                0x0001,
+            ),
+        ],
+    );
+    let image = build_test_jimage(&[
+        ("java.base", "module-info.class", b"x"),
+        ("java.sql", "module-info.class", b"x"),
+        (
+            "java.time",
+            "java/time/FakeDate.class",
+            date_class.as_slice(),
+        ),
+    ]);
+    let modules_path = fake_jdk.join("lib/modules");
+    std::fs::write(&modules_path, image).unwrap();
+
+    let module_path = root.join("module-info.java");
+    let module_source = "module demo.mod {\n    requires java.sql;\n}\n";
+    std::fs::write(&module_path, module_source).unwrap();
+    let module_uri = file_uri(&module_path);
+
+    let uses_source = "package app;\n\nimport java.time.FakeDate;\n\nclass Use {\n    void run() {\n        FakeDate today = FakeDate.now();\n        int year = today.getYear();\n        var later = today.plusYears(1L);\n    }\n}\n";
+    let uses_path = root.join("src/main/java/app/Use.java");
+    std::fs::create_dir_all(uses_path.parent().unwrap()).unwrap();
+    std::fs::write(&uses_path, uses_source).unwrap();
+    let uses_uri = file_uri(&uses_path);
+
+    let jdk_env = fake_jdk.to_string_lossy().into_owned();
+    let mut client = Client::start_with_env(&[("ARRO_JLS_JDK_HOME", &jdk_env)]);
+    client.initialize(&root);
+    assert_eq!(client.open(&module_uri, module_source), json!([]));
+
+    let needle_pos = module_source.find("requires java.").unwrap() + "requires java.".len();
+    let completion = client.request(
+        "textDocument/completion",
+        json!({
+            "textDocument": {"uri": module_uri},
+            "position": position_at_byte(module_source, needle_pos)
+        }),
+    );
+    let module_labels = labels(&completion);
+    assert!(
+        module_labels.contains(&"java.sql".to_owned())
+            && module_labels.contains(&"java.base".to_owned()),
+        "{module_labels:?}"
+    );
+
+    let module_name_pos = module_source.find("java.sql").unwrap() + 2;
+    let definition = client.request(
+        "textDocument/definition",
+        json!({
+            "textDocument": {"uri": module_uri},
+            "position": position_at_byte(module_source, module_name_pos)
+        }),
+    );
+    let definition = definition.as_array().expect("module definition");
+    assert!(
+        definition[0]["uri"]
+            .as_str()
+            .is_some_and(|uri| uri.ends_with("/lib/modules")),
+        "{definition:?}"
+    );
+
+    assert_eq!(client.open(&uses_uri, uses_source), json!([]));
+
+    let get_year = occurrence_byte_via_scan(uses_source, "today.getYear", 0) + "today.".len();
+    let hover = client.request(
+        "textDocument/hover",
+        json!({
+            "textDocument": {"uri": uses_uri},
+            "position": position_at_byte(uses_source, get_year)
+        }),
+    );
+    let hover_value = hover["contents"]["value"].as_str().unwrap_or_default();
+    assert!(hover_value.contains("int getYear()"), "{hover_value}");
+
+    let dot = occurrence_byte_via_scan(uses_source, "today.getYear", 0) + "today.".len();
+    let completion = client.request(
+        "textDocument/completion",
+        json!({
+            "textDocument": {"uri": uses_uri},
+            "position": position_at_byte(uses_source, dot)
+        }),
+    );
+    let member_labels = labels(&completion);
+    assert!(
+        member_labels.contains(&"getYear".to_owned())
+            && member_labels.contains(&"plusYears".to_owned()),
+        "{member_labels:?}"
+    );
+
+    let definition = client.request(
+        "textDocument/definition",
+        json!({
+            "textDocument": {"uri": uses_uri},
+            "position": position_at_byte(uses_source, get_year)
+        }),
+    );
+    let uri_value = definition[0]["uri"].as_str().unwrap_or("");
+    if uri_value.starts_with("jdt://") {
+        let contents = client.request("java/classFileContents", json!({"uri": uri_value}));
+        assert!(
+            contents.as_str().unwrap_or("").contains("FakeDate"),
+            "outline: {contents}"
+        );
+    } else {
+        assert!(uri_value.ends_with("/lib/modules"), "{definition}");
+    }
+
+    let links = client.request(
+        "textDocument/documentLink",
+        json!({"textDocument": {"uri": uses_uri}}),
+    );
+    let targets: Vec<&str> = links
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|link| link["target"].as_str())
+        .collect();
+    assert!(
+        targets
+            .iter()
+            .any(|target| target.ends_with("/lib/modules")),
+        "missing jimage link: {links}"
+    );
+
+    client.close_document(&uses_uri);
+    client.close_document(&module_uri);
+    client.shutdown();
+}
+
+#[test]
+fn legacy_rt_jar_module_completion_is_empty() {
+    let root = project_dir("legacy-rt-modules");
+    let fake_jdk = root.join("fake-jdk8");
+    std::fs::create_dir_all(fake_jdk.join("jre/lib")).unwrap();
+    std::fs::write(fake_jdk.join("jre/lib/rt.jar"), b"rt").unwrap();
+    let module_path = root.join("module-info.java");
+    let module_source = "module demo.mod {\n    requires java.sql;\n}\n";
+    std::fs::write(&module_path, module_source).unwrap();
+    let module_uri = file_uri(&module_path);
+    let jdk_env = fake_jdk.to_string_lossy().into_owned();
+    let mut client = Client::start_with_env(&[("ARRO_JLS_JDK_HOME", &jdk_env)]);
+    client.initialize(&root);
+    assert_eq!(client.open(&module_uri, module_source), json!([]));
+
+    let needle_pos = module_source.find("requires java.").unwrap() + "requires java.".len();
+    let completion = client.request(
+        "textDocument/completion",
+        json!({
+            "textDocument": {"uri": module_uri},
+            "position": position_at_byte(module_source, needle_pos)
+        }),
+    );
+    assert_eq!(labels(&completion), Vec::<String>::new());
+    let module_name_pos = module_source.find("java.sql").unwrap() + 2;
+    let definition = client.request(
+        "textDocument/definition",
+        json!({
+            "textDocument": {"uri": module_uri},
+            "position": position_at_byte(module_source, module_name_pos)
+        }),
+    );
+    assert!(
+        definition.is_null() || definition.as_array().is_some_and(|items| items.is_empty()),
+        "{definition:?}"
+    );
+    client.close_document(&module_uri);
     client.shutdown();
 }
 

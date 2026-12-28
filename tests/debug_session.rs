@@ -244,44 +244,68 @@ impl Dap {
     }
 }
 
+fn jdk_version(path: &Path) -> Option<u32> {
+    let release = fs::read_to_string(path.join("release")).ok()?;
+    let value = release
+        .lines()
+        .find_map(|line| line.strip_prefix("JAVA_VERSION="))?
+        .trim_matches('"');
+    let mut parts = value.split('.');
+    let first = parts.next()?;
+    let major = if first == "1" { parts.next()? } else { first };
+    major.parse().ok()
+}
+
+fn jdk_version_matches(path: &Path, version: &str) -> bool {
+    version == "current" || jdk_version(path).is_some_and(|major| major.to_string() == version)
+}
+
+fn has_java(path: &Path) -> bool {
+    path.join("bin/java.exe").is_file() || path.join("bin/java").is_file()
+}
+
 fn jdk_home(version: &str) -> Option<PathBuf> {
     if let Ok(home) = std::env::var("JAVA_HOME") {
         let path = PathBuf::from(home);
-        if (path.join("bin/java.exe").is_file() || path.join("bin/java").is_file())
-            && (version == "current" || version_matches(&path, version))
-        {
+        if has_java(&path) && jdk_version_matches(&path, version) {
             return Some(path);
         }
     }
     if let Ok(corpus) = std::env::var("IDE_CORPUS") {
         let path = PathBuf::from(corpus).join("jdk").join(version);
-        if path.join("bin/java.exe").is_file() || path.join("bin/java").is_file() {
+        if has_java(&path) && jdk_version_matches(&path, version) {
             return Some(path);
         }
     }
     None
 }
 
-fn version_matches(path: &Path, version: &str) -> bool {
-    if version == "current" {
-        return true;
+/// Finds the lowest available JDK whose major version is at least
+/// `min_version`, preferring an explicitly configured JAVA_HOME before the
+/// corpus.
+fn jdk_home_at_least(min_version: u32) -> Option<PathBuf> {
+    if let Ok(home) = std::env::var("JAVA_HOME") {
+        let path = PathBuf::from(home);
+        if has_java(&path) && jdk_version(&path).is_some_and(|major| major >= min_version) {
+            return Some(path);
+        }
     }
-    let release = fs::read_to_string(path.join("release")).unwrap_or_default();
-    let major = release
-        .lines()
-        .find_map(|line| line.strip_prefix("JAVA_VERSION="))
-        .map(|value| value.trim_matches('"'))
-        .map(|value| {
-            let mut parts = value.split('.');
-            let first = parts.next().unwrap_or("");
-            if first == "1" {
-                parts.next().unwrap_or("").to_owned()
-            } else {
-                first.to_owned()
-            }
-        })
-        .unwrap_or_default();
-    major == version
+    if let Ok(corpus) = std::env::var("IDE_CORPUS") {
+        let base = PathBuf::from(corpus).join("jdk");
+        let candidates: Vec<PathBuf> = fs::read_dir(&base)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                has_java(path) && jdk_version(path).is_some_and(|major| major >= min_version)
+            })
+            .collect();
+        return candidates
+            .into_iter()
+            .min_by_key(|path| jdk_version(path).unwrap_or(u32::MAX));
+    }
+    None
 }
 
 fn java_exe(jdk: &Path) -> PathBuf {
@@ -300,11 +324,7 @@ struct Program {
     source: PathBuf,
 }
 
-fn build_program(name: &str, source: &str) -> Option<(Program, PathBuf)> {
-    let Some(jdk) = jdk_home("current") else {
-        eprintln!("debug tests skipped: no JDK (set JAVA_HOME or IDE_CORPUS)");
-        return None;
-    };
+fn build_program_in(jdk: &Path, name: &str, source: &str) -> Option<(Program, PathBuf)> {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join("debug-sessions")
         .join(name);
@@ -315,7 +335,7 @@ fn build_program(name: &str, source: &str) -> Option<(Program, PathBuf)> {
     fs::write(&source_path, source).unwrap();
     let classes = dir.join("classes");
     fs::create_dir_all(&classes).unwrap();
-    let output = Command::new(javac_exe(&jdk))
+    let output = Command::new(javac_exe(jdk))
         .arg("-g")
         .arg("-d")
         .arg(&classes)
@@ -333,8 +353,16 @@ fn build_program(name: &str, source: &str) -> Option<(Program, PathBuf)> {
             classes,
             source: source_path,
         },
-        jdk,
+        jdk.to_path_buf(),
     ))
+}
+
+fn build_program(name: &str, source: &str) -> Option<(Program, PathBuf)> {
+    let Some(jdk) = jdk_home("current") else {
+        eprintln!("debug tests skipped: no JDK (set JAVA_HOME or IDE_CORPUS)");
+        return None;
+    };
+    build_program_in(&jdk, name, source)
 }
 
 struct JavaProcess {
@@ -681,36 +709,7 @@ fn build_program_jdk(version: &str, name: &str, source: &str) -> Option<(Program
         eprintln!("debug test {name} skipped: no JDK {version}");
         return None;
     };
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join("debug-sessions")
-        .join(name);
-    let _ = fs::remove_dir_all(&dir);
-    let sources = dir.join("src/probe");
-    fs::create_dir_all(&sources).unwrap();
-    let source_path = sources.join("Probe.java");
-    fs::write(&source_path, source).unwrap();
-    let classes = dir.join("classes");
-    fs::create_dir_all(&classes).unwrap();
-    let output = Command::new(javac_exe(&jdk))
-        .arg("-g")
-        .arg("-d")
-        .arg(&classes)
-        .arg(&source_path)
-        .output()
-        .expect("javac runs");
-    assert!(
-        output.status.success(),
-        "javac ({version}) failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Some((
-        Program {
-            dir: dir.clone(),
-            classes,
-            source: source_path,
-        },
-        jdk,
-    ))
+    build_program_in(&jdk, name, source)
 }
 
 fn attach_with(lsp: &mut Lsp, jdk_port: u16, project_root: &Path, extra: Value) -> Dap {
@@ -1339,34 +1338,11 @@ public class Probe {
 
 #[test]
 fn virtual_thread_breakpoint_on_jdk21() {
-    if jdk_home("21").is_none() && jdk_home("current").is_none() {
+    let Some(jdk) = jdk_home("21").or_else(|| jdk_home_at_least(21)) else {
+        eprintln!("debug test virtual_thread_breakpoint_on_jdk21 skipped: no JDK 21 or newer");
         return;
-    }
-    let version = if jdk_home("21").is_some() {
-        "21"
-    } else {
-        "current"
     };
-    if version == "current" {
-        // Thread.ofVirtual needs JDK 21; skip when the current JDK is older.
-        let Some(jdk) = jdk_home("current") else {
-            return;
-        };
-        let output = Command::new(java_exe(&jdk)).arg("-version").output();
-        let text = output
-            .map(|out| String::from_utf8_lossy(&out.stderr).into_owned())
-            .unwrap_or_default();
-        if !text.contains("21")
-            && !text.contains("22")
-            && !text.contains("23")
-            && !text.contains("24")
-            && !text.contains("25")
-        {
-            return;
-        }
-    }
-    let Some((program, jdk)) = build_program_jdk(version, "virtual-threads", VIRTUAL_PROGRAM)
-    else {
+    let Some((program, jdk)) = build_program_in(&jdk, "virtual-threads", VIRTUAL_PROGRAM) else {
         return;
     };
     let java = JavaProcess::start(&jdk, &program.classes, "probe.Probe", true);

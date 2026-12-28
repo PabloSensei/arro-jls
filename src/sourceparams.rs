@@ -105,38 +105,6 @@ fn cached_origin(fqn: &str) -> Option<crate::builtins::ExternalOrigin> {
     origin
 }
 
-fn source_archive_for(
-    origin: &crate::builtins::ExternalOrigin,
-) -> Option<(PathBuf, Option<String>)> {
-    use crate::builtins::ExternalKind;
-    match origin.kind {
-        ExternalKind::Jar => {
-            let file_name = origin.archive.file_name()?.to_str()?;
-            let stem = file_name.strip_suffix(".jar")?;
-            let candidate = origin.archive.with_file_name(format!("{stem}-sources.jar"));
-            if candidate.is_file() {
-                Some((candidate, None))
-            } else {
-                None
-            }
-        }
-        ExternalKind::Jmod => {
-            let jdk = origin.archive.parent()?.parent()?;
-            let candidate = jdk.join("lib").join("src.zip");
-            candidate
-                .is_file()
-                .then(|| (candidate, origin.module.clone()))
-        }
-        ExternalKind::JImage => {
-            let lib = origin.archive.parent()?;
-            let candidate = lib.join("src.zip");
-            candidate
-                .is_file()
-                .then(|| (candidate, origin.module.clone()))
-        }
-    }
-}
-
 fn relative_type_path(fqn: &str, outer_name: &str) -> Vec<String> {
     let parts: Vec<&str> = fqn.split('.').collect();
     if let Some(position) = parts.iter().rposition(|part| *part == outer_name) {
@@ -363,10 +331,8 @@ fn index_source(text: &str) -> Option<SourceFileIndex> {
 
 fn load_source_index(fqn: &str) -> Option<Arc<SourceFileIndex>> {
     let origin = cached_origin(fqn)?;
-    let class_stem = origin.entry.strip_suffix(".class")?;
-    let outer = class_stem.split('$').next()?;
-    let source_relative = format!("{outer}.java");
-    let (source_archive, module) = source_archive_for(&origin)?;
+    let source_relative = origin.source_relative()?;
+    let (source_archive, candidates) = origin.source_location()?;
     let key = format!("{}::{}", source_archive.display(), source_relative);
     if let Ok(cache) = cache().lock() {
         if let Some(found) = cache.get(&key) {
@@ -374,11 +340,6 @@ fn load_source_index(fqn: &str) -> Option<Arc<SourceFileIndex>> {
         }
     }
     let text = open_archive(&source_archive).and_then(|archive| {
-        let mut candidates = Vec::new();
-        if let Some(module) = module.as_deref().filter(|module| !module.is_empty()) {
-            candidates.push(format!("{module}/{source_relative}"));
-        }
-        candidates.push(source_relative.clone());
         candidates
             .iter()
             .find_map(|candidate| archive.read_entry(candidate))

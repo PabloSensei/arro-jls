@@ -66,20 +66,7 @@ pub(super) fn resolve_source_attachment(_server: &mut Server, params: &Value) ->
         });
     };
     let attached = attached_source(&origin);
-    let default_source = attached.or_else(|| {
-        if origin.archive.extension().and_then(|e| e.to_str()) == Some("jar") {
-            let stem = origin
-                .archive
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_suffix(".jar"))
-                .unwrap_or("");
-            let candidate = origin.archive.with_file_name(format!("{stem}-sources.jar"));
-            candidate.is_file().then_some(candidate)
-        } else {
-            None
-        }
-    });
+    let default_source = attached.or_else(|| origin.source_archive().map(|(path, _)| path));
     json!({
         "attributes": {
             "jarPath": jar.display().to_string(),

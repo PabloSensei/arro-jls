@@ -17,13 +17,20 @@ struct Client {
 
 impl Client {
     fn start() -> Self {
+        Self::start_with_env(&[])
+    }
+
+    fn start_with_env(env: &[(&str, &str)]) -> Self {
         let exe = env!("CARGO_BIN_EXE_arro-jls");
-        let mut child = Command::new(exe)
+        let mut command = Command::new(exe);
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::inherit());
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let reader = BufReader::new(child.stdout.take().unwrap());
         Self {
@@ -789,7 +796,11 @@ fn modern_java_features_parse_without_syntax_errors() {
     let path = root.join("Features.java");
     std::fs::write(&path, MODERN_JAVA_SOURCE).unwrap();
     let uri = file_uri(&path);
-    let mut client = Client::start();
+    let fake_jdk = root.join("builtin-only-jdk");
+    std::fs::create_dir_all(fake_jdk.join("lib")).unwrap();
+    std::fs::write(fake_jdk.join("lib/modules"), b"not a jimage").unwrap();
+    let fake_jdk_env = fake_jdk.to_string_lossy().into_owned();
+    let mut client = Client::start_with_env(&[("ARRO_JLS_JDK_HOME", &fake_jdk_env)]);
     client.initialize(&root);
     let _ = client.request("workspace/symbol", json!({"query": "__probe_404__"}));
     let diagnostics = client.open(&uri, MODERN_JAVA_SOURCE);

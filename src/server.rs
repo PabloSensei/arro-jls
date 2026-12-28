@@ -6664,44 +6664,8 @@ fn external_source_definition(
     kind: SymbolKind,
 ) -> Option<(PathBuf, Range)> {
     let origin = crate::builtins::external_class_origin(fqn)?;
-    let class_stem = origin.entry.strip_suffix(".class")?;
-    let outer = class_stem.split('$').next()?;
-    let source_relative = format!("{outer}.java");
-    let (source_archive, module) = match origin.kind {
-        crate::builtins::ExternalKind::Jar => {
-            let file_name = origin.archive.file_name()?.to_str()?;
-            let stem = file_name.strip_suffix(".jar")?;
-            let candidate = origin.archive.with_file_name(format!("{stem}-sources.jar"));
-            if !candidate.is_file() {
-                return None;
-            }
-            (candidate, None)
-        }
-        crate::builtins::ExternalKind::Jmod => {
-            let jdk = origin.archive.parent()?.parent()?;
-            let candidate = jdk.join("lib").join("src.zip");
-            if !candidate.is_file() {
-                return None;
-            }
-            (candidate, origin.module.clone())
-        }
-        crate::builtins::ExternalKind::JImage => {
-            let lib = origin.archive.parent()?;
-            let candidate = lib.join("src.zip");
-            if !candidate.is_file() {
-                return None;
-            }
-            (candidate, origin.module.clone())
-        }
-    };
+    let (source_archive, candidates) = origin.source_location()?;
     let archive = crate::archive::Archive::open_all(&source_archive)?;
-    let mut candidates = Vec::new();
-    if let Some(module) = module
-        && !module.is_empty()
-    {
-        candidates.push(format!("{module}/{source_relative}"));
-    }
-    candidates.push(source_relative);
     let (entry_name, bytes) = candidates.iter().find_map(|candidate| {
         archive
             .read_entry(candidate)

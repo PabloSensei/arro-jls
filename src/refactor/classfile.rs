@@ -76,42 +76,19 @@ pub(super) fn fqn_from_jdt_uri_public(uri: &str) -> Option<String> {
     })
 }
 
-fn class_bytes(origin: &crate::builtins::ExternalOrigin) -> Option<Vec<u8>> {
-    match origin.kind {
-        ExternalKind::JImage => {
-            let image = crate::jimage::JImage::open(&origin.archive)?;
-            let entry = origin.entry.trim_start_matches('/');
-            image
-                .read_class(entry)
-                .or_else(|| image.read_class(&format!("/{entry}")))
-        }
-        ExternalKind::Jar | ExternalKind::Jmod => {
-            let archive = crate::archive::Archive::open_all(&origin.archive)?;
-            let entry = origin.entry.trim_start_matches('/').to_owned();
-            let stripped = entry.strip_prefix("classes/").unwrap_or(&entry).to_owned();
-            for candidate in [
-                entry.clone(),
-                format!("classes/{stripped}"),
-                stripped.clone(),
-            ] {
-                if let Some(bytes) = archive.read_entry(&candidate) {
-                    return Some(bytes);
-                }
-            }
-            archive.read_class(&stripped)
-        }
-    }
-}
-
 fn source_text_of(
     server: &mut Server,
     origin: &crate::builtins::ExternalOrigin,
     fqn: &str,
 ) -> Option<String> {
-    let source_archive = super::misc::attached_source(origin);
-    let (archive_path, module) = match source_archive {
-        Some(path) => (path, origin.module.clone()),
-        None => default_source_archive(origin)?,
+    let attached = super::misc::attached_source(origin);
+    let relative = origin.source_relative()?;
+    let (archive_path, candidates) = match attached {
+        Some(path) => (
+            path,
+            crate::builtins::source_candidates(origin.module.as_deref(), &relative),
+        ),
+        None => origin.source_location()?,
     };
     if archive_path.is_dir() {
         let package_path = fqn.replace('.', "/") + ".java";
@@ -130,16 +107,6 @@ fn source_text_of(
         return fs::read_to_string(candidate).ok();
     }
     let archive = crate::archive::Archive::open_all(&archive_path)?;
-    let class_stem = origin.entry.strip_suffix(".class")?;
-    let outer = class_stem.split('$').next()?;
-    let source_relative = format!("{outer}.java");
-    let mut candidates = Vec::new();
-    if let Some(module) = &module
-        && !module.is_empty()
-    {
-        candidates.push(format!("{module}/{source_relative}"));
-    }
-    candidates.push(source_relative);
     for candidate in &candidates {
         if let Some(bytes) = archive.read_entry(candidate) {
             let text = String::from_utf8_lossy(&bytes).into_owned();
@@ -148,33 +115,6 @@ fn source_text_of(
         }
     }
     None
-}
-
-fn default_source_archive(
-    origin: &crate::builtins::ExternalOrigin,
-) -> Option<(PathBuf, Option<String>)> {
-    match origin.kind {
-        ExternalKind::Jar => {
-            let file_name = origin.archive.file_name()?.to_str()?;
-            let stem = file_name.strip_suffix(".jar")?;
-            let candidate = origin.archive.with_file_name(format!("{stem}-sources.jar"));
-            candidate.is_file().then_some((candidate, None))
-        }
-        ExternalKind::Jmod => {
-            let jdk = origin.archive.parent()?.parent()?;
-            let candidate = jdk.join("lib").join("src.zip");
-            candidate
-                .is_file()
-                .then_some((candidate, origin.module.clone()))
-        }
-        ExternalKind::JImage => {
-            let lib = origin.archive.parent()?;
-            let candidate = lib.join("src.zip");
-            candidate
-                .is_file()
-                .then_some((candidate, origin.module.clone()))
-        }
-    }
 }
 
 fn primitive_or_object_default(text: &str) -> Option<String> {
@@ -465,41 +405,55 @@ fn render_outline(
     out
 }
 
+fn is_direct_nested_class(name: &str, outer_name: &str) -> bool {
+    let prefix = format!("{outer_name}$");
+    let file = name.rsplit('/').next().unwrap_or(name);
+    file.starts_with(&prefix)
+        && file.ends_with(".class")
+        && !file
+            .trim_end_matches(".class")
+            .strip_prefix(&prefix)
+            .is_some_and(|rest| rest.chars().next().is_some_and(|ch| ch.is_ascii_digit()))
+}
+
+fn push_nested_class(nested: &mut Vec<BuiltinType>, bytes: &[u8]) {
+    if let Some(parsed) = crate::classfile::parse_class(bytes) {
+        nested.push(parsed);
+    }
+}
+
 fn nested_types(origin: &crate::builtins::ExternalOrigin, ty: &BuiltinType) -> Vec<BuiltinType> {
     let mut nested = Vec::new();
-    let Some(bytes) = class_bytes(origin) else {
-        return nested;
-    };
-    let _ = bytes;
-    // Enumerate sibling class entries of the archive that are direct nested
-    // types of this class.
-    let archive_path = &origin.archive;
-    if archive_path.is_file()
-        && let Some(archive) = crate::archive::Archive::open_all(archive_path)
-    {
-        let outer_name = ty.name.clone();
-        let prefix = format!("{outer_name}$");
-        let mut names: Vec<String> = archive
-            .class_names()
-            .filter(|name| {
-                let file = name.rsplit('/').next().unwrap_or(name);
-                file.starts_with(&prefix)
-                    && file.ends_with(".class")
-                    && !file
-                        .trim_end_matches(".class")
-                        .strip_prefix(&prefix)
-                        .is_some_and(|rest| {
-                            rest.chars().next().is_some_and(|ch| ch.is_ascii_digit())
-                        })
-            })
-            .map(str::to_owned)
-            .collect();
-        names.sort();
-        for name in names.into_iter().take(32) {
-            if let Some(bytes) = archive.read_entry(&name)
-                && let Some(parsed) = crate::classfile::parse_class(&bytes)
-            {
-                nested.push(parsed);
+    let outer_name = ty.name.as_str();
+    match origin.kind {
+        ExternalKind::JImage => {
+            let Some(image) = crate::jimage::JImage::open(&origin.archive) else {
+                return nested;
+            };
+            let mut names: Vec<&str> = image
+                .class_names()
+                .filter(|name| is_direct_nested_class(name, outer_name))
+                .collect();
+            names.sort();
+            for name in names.into_iter().take(32) {
+                if let Some(bytes) = image.read_class(name) {
+                    push_nested_class(&mut nested, &bytes);
+                }
+            }
+        }
+        ExternalKind::Jar | ExternalKind::Jmod => {
+            let Some(archive) = crate::archive::Archive::open_all(&origin.archive) else {
+                return nested;
+            };
+            let mut names: Vec<&str> = archive
+                .class_names()
+                .filter(|name| is_direct_nested_class(name, outer_name))
+                .collect();
+            names.sort();
+            for name in names.into_iter().take(32) {
+                if let Some(bytes) = archive.read_entry(name) {
+                    push_nested_class(&mut nested, &bytes);
+                }
             }
         }
     }
@@ -514,7 +468,7 @@ pub(super) fn outline_for_fqn(fqn: &str) -> Option<String> {
     })?;
     let origin = crate::builtins::external_class_origin(fqn);
     let extras = origin.as_ref().and_then(|origin| {
-        let bytes = class_bytes(origin)?;
+        let bytes = origin.class_bytes()?;
         class_extras(&bytes)
     });
     let nested = origin
