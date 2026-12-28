@@ -29,7 +29,15 @@ fn context_snapshot(server: &mut Server, params: &Value) -> Option<(Snapshot, us
         .and_then(|value| serde_json::from_value::<Position>(value.clone()).ok())
         .map(|position| doc.lines.offset(&doc.text, position))
         .unwrap_or(start);
-    Some((doc, start, end.max(start)))
+    let end = end.max(start);
+    let start = if end > start {
+        trimmed_selection(&doc.text, start, end)
+            .map(|(start, _, _)| start)
+            .unwrap_or(start)
+    } else {
+        start
+    };
+    Some((doc, start, end))
 }
 
 fn unique_generated_name(text: &str, base: &str) -> String {
@@ -393,128 +401,6 @@ fn extract_constant_edits(
     Ok(ExtractResult { edits, name })
 }
 
-fn extract_method_edits(
-    doc: &Snapshot,
-    model: &SemanticModel,
-    signature: &SignatureInfo,
-    start: usize,
-    end: usize,
-) -> Result<ExtractResult, String> {
-    let text = &doc.text;
-    let trimmed = text.get(start..end).ok_or("Invalid selection")?.trim();
-    if trimmed.is_empty() || !(trimmed.ends_with(';') || trimmed.ends_with('}')) {
-        return Err("Select statements to extract".to_owned());
-    }
-    if ["return", "throw", "break", "continue", "yield"]
-        .iter()
-        .any(|keyword| contains_identifier(trimmed, keyword))
-    {
-        return Err(
-            "Statements with return, throw, break, continue or yield cannot be extracted"
-                .to_owned(),
-        );
-    }
-    // A local declared inside the extracted statements and used afterwards
-    // cannot be moved into a void method without changing the meaning.
-    if let Some((body_start, body_end)) = signature.body_span {
-        for decl in &model.var_decls {
-            if decl.is_field
-                || decl.name_start < start
-                || decl.name_end > end
-                || decl.name.is_empty()
-            {
-                continue;
-            }
-            for token in &doc.index.tokens {
-                if token.kind != TokKind::Ident
-                    || token.start < end.max(body_start)
-                    || token.end > body_end
-                    || java::token_text(&doc.text, token) != decl.name
-                {
-                    continue;
-                }
-                if model.resolve_local(&decl.name, token.start).is_some() {
-                    return Err(format!(
-                        "The extracted statements declare '{}', which is used afterwards",
-                        decl.name
-                    ));
-                }
-            }
-        }
-    }
-    let mut locals: Vec<&crate::model::LocalSymbol> = Vec::new();
-    for local in &model.locals {
-        if local.scope_start <= start
-            && end <= local.scope_end
-            && contains_identifier(trimmed, &local.name)
-            && !locals.iter().any(|existing| existing.name == local.name)
-        {
-            if local.type_display.is_empty() || local.type_display == "var" {
-                return Err("The type of a captured local variable is unknown".to_owned());
-            }
-            // Only pass locals that are read, not assigned.
-            if contains_identifier(trimmed, &format!("{} =", local.name))
-                || contains_identifier(trimmed, &format!("{}.", local.name))
-            {
-                return Err("The extracted statements modify a local variable".to_owned());
-            }
-            locals.push(local);
-        }
-    }
-    locals.sort_by_key(|local| local.name_start);
-    let owner = model
-        .types
-        .iter()
-        .find(|ty| ty.name == signature.owner && ty.span_start <= start && start <= ty.span_end)
-        .ok_or("No enclosing type")?;
-    let close_brace = text[..owner.span_end.min(text.len())]
-        .rfind('}')
-        .ok_or("No enclosing type")?;
-    let close_line_start = text[..close_brace].rfind('\n').map_or(0, |index| index + 1);
-    let close_indent: String = text[close_line_start..close_brace]
-        .chars()
-        .take_while(|ch| *ch == ' ' || *ch == '\t')
-        .collect();
-    let member_indent = format!("{close_indent}    ");
-    let body_indent = format!("{member_indent}    ");
-    let original_line_start = text[..start].rfind('\n').map_or(0, |index| index + 1);
-    let original_indent: String = text[original_line_start..]
-        .chars()
-        .take_while(|ch| *ch == ' ' || *ch == '\t')
-        .collect();
-    let mut body_lines = Vec::new();
-    for (index, line) in trimmed.lines().enumerate() {
-        if index == 0 {
-            body_lines.push(format!("{body_indent}{line}"));
-        } else if line.trim().is_empty() {
-            body_lines.push(String::new());
-        } else {
-            let rest = line.strip_prefix(original_indent.as_str()).unwrap_or(line);
-            body_lines.push(format!("{body_indent}{rest}"));
-        }
-    }
-    let name = unique_generated_name(text, "extracted");
-    let params: Vec<String> = locals
-        .iter()
-        .map(|local| format!("{} {}", local.type_display, local.name))
-        .collect();
-    let args: Vec<&str> = locals.iter().map(|local| local.name.as_str()).collect();
-    let static_kw = if signature.is_static { "static " } else { "" };
-    let header = format!(
-        "{member_indent}private {static_kw}void {name}({}) {{",
-        params.join(", ")
-    );
-    let method_body = format!("{header}\n{}\n{member_indent}}}\n", body_lines.join("\n"));
-    let mut edits = Vec::new();
-    if text[close_line_start..close_brace].trim().is_empty() {
-        edits.push((close_line_start, close_line_start, method_body));
-    } else {
-        edits.push((close_brace, close_brace, format!("\n{method_body}")));
-    }
-    edits.push((start, end, format!("{name}({});", args.join(", "))));
-    Ok(ExtractResult { edits, name })
-}
-
 fn expression_references_local(
     doc: &Snapshot,
     model: &SemanticModel,
@@ -751,6 +637,16 @@ pub(super) fn code_action_extras(server: &mut Server, uri: &str, params: &Value)
         .unwrap_or(start_pos);
     let start = doc.lines.offset(&doc.text, start_pos);
     let end = doc.lines.offset(&doc.text, end_pos).max(start);
+    let caret_span = if start == end {
+        doc.model
+            .as_ref()
+            .and_then(|model| super::caret_selection(&doc.text, model, start))
+    } else {
+        None
+    };
+    let trimmed_span = trimmed_selection(&doc.text, start, end).map(|(s, e, _)| (s, e));
+    let action_span = caret_span.or(trimmed_span).unwrap_or((start, end));
+    let (action_start, action_end) = action_span;
     let context = json!({
         "textDocument": {"uri": uri},
         "range": {
@@ -776,27 +672,32 @@ pub(super) fn code_action_extras(server: &mut Server, uri: &str, params: &Value)
             }
         }));
     }
-    if let Some((sel_start, sel_end, trimmed)) = trimmed_selection(&doc.text, start, end) {
-        let in_method = doc.model.as_ref().is_some_and(|model| {
-            model.signatures.iter().any(|signature| {
-                signature.body_span.is_some_and(|(body_start, body_end)| {
-                    sel_start >= body_start && sel_end <= body_end
-                })
+    if let Some(model) = doc.model.as_ref()
+        && let Some((sel_start, sel_end, trimmed)) =
+            trimmed_selection(&doc.text, action_start, action_end)
+        && super::has_expression_record(model, sel_start, sel_end)
+    {
+        let in_method = model.signatures.iter().any(|signature| {
+            signature.body_span.is_some_and(|(body_start, body_end)| {
+                sel_start >= body_start && sel_end <= body_end
             })
         });
-        if in_method && !trimmed.contains(';') && !trimmed.contains('{') && !trimmed.contains('}') {
-            let mut param_context = context.clone();
-            param_context["range"] = json!({
+        let expression_context = json!({
+            "textDocument": {"uri": uri},
+            "range": {
                 "start": doc.lines.position(&doc.text, sel_start),
-                "end": doc.lines.position(&doc.text, sel_end),
-            });
+                "end": doc.lines.position(&doc.text, sel_end)
+            },
+            "context": {"diagnostics": []}
+        });
+        if in_method && !trimmed.contains(';') && !trimmed.contains('{') && !trimmed.contains('}') {
             actions.push(json!({
                 "title": "Introduce Parameter...",
                 "kind": "refactor.introduce.parameter",
                 "command": {
                     "title": "Introduce Parameter",
                     "command": "java.action.applyRefactoringCommand",
-                    "arguments": ["introduceParameter", param_context]
+                    "arguments": ["introduceParameter", expression_context]
                 }
             }));
         }
@@ -806,18 +707,13 @@ pub(super) fn code_action_extras(server: &mut Server, uri: &str, params: &Value)
             && !trimmed.contains('}')
             && doc.enclosing_type(sel_start).is_some()
         {
-            let mut field_context = context.clone();
-            field_context["range"] = json!({
-                "start": doc.lines.position(&doc.text, sel_start),
-                "end": doc.lines.position(&doc.text, sel_end),
-            });
             actions.push(json!({
                 "title": "Extract Field...",
                 "kind": "refactor.extract.field",
                 "command": {
                     "title": "Extract Field",
                     "command": "java.action.applyRefactoringCommand",
-                    "arguments": ["extractField", field_context, {"initializedScopes": ["Field initializer"]}]
+                    "arguments": ["extractField", expression_context, {"initializedScopes": ["Field initializer"]}]
                 }
             }));
             if pure_expression(trimmed) {
@@ -828,43 +724,54 @@ pub(super) fn code_action_extras(server: &mut Server, uri: &str, params: &Value)
                     "command": {
                         "title": "Extract Variable",
                         "command": "java.action.applyRefactoringCommand",
-                        "arguments": ["extractVariable", field_context, {"replaceAll": true}]
+                        "arguments": ["extractVariable", expression_context, {"replaceAll": true}]
                     }
                 }));
             }
         }
     }
+    let convert_start = trimmed_span.map_or(start, |(s, _)| s);
     if let Some(model) = doc.model.as_ref()
-        && model
-            .var_decls
-            .iter()
-            .any(|decl| !decl.is_field && start >= decl.type_start && start <= decl.name_end)
+        && model.var_decls.iter().any(|decl| {
+            !decl.is_field && convert_start >= decl.type_start && convert_start <= decl.name_end
+        })
     {
+        let mut convert_context = context.clone();
+        convert_context["range"] = json!({
+            "start": doc.lines.position(&doc.text, convert_start),
+            "end": doc.lines.position(&doc.text, convert_start),
+        });
         actions.push(json!({
             "title": "Convert to field...",
             "kind": "refactor.extract.field",
             "command": {
                 "title": "Convert to Field",
                 "command": "java.action.applyRefactoringCommand",
-                "arguments": ["convertVariableToField", context, {"initializedScopes": ["Field initializer"]}]
+                "arguments": ["convertVariableToField", convert_context, {"initializedScopes": ["Field initializer"]}]
             }
         }));
     }
-    if let Some(ty) = doc.enclosing_type(start)
+    if let Some(ty) = doc.enclosing_type(trimmed_span.map_or(start, |(s, _)| s))
         && ty.kind == SymbolKind::Class
     {
+        let iface_start = trimmed_span.map_or(start, |(s, _)| s);
         let line_start = doc.text[..ty.name_start].rfind('\n').map_or(0, |i| i + 1);
         let line_end = doc.text[ty.name_start..]
             .find('\n')
             .map_or(doc.text.len(), |i| ty.name_start + i);
-        if start >= line_start && start <= line_end {
+        if iface_start >= line_start && iface_start <= line_end {
+            let mut iface_context = context.clone();
+            iface_context["range"] = json!({
+                "start": doc.lines.position(&doc.text, iface_start),
+                "end": doc.lines.position(&doc.text, iface_start),
+            });
             actions.push(json!({
                 "title": "Extract Interface...",
                 "kind": "refactor.extract.interface",
                 "command": {
                     "title": "Extract Interface",
                     "command": "java.action.applyRefactoringCommand",
-                    "arguments": ["extractInterface", context]
+                    "arguments": ["extractInterface", iface_context]
                 }
             }));
         }
@@ -894,92 +801,76 @@ pub(super) fn infer_selection(server: &mut Server, params: &Value) -> Value {
     if let Some(range) = range {
         let start = doc.lines.offset(&doc.text, range.start);
         let end = doc.lines.offset(&doc.text, range.end);
-        if end > start {
+        if end > start
+            && let Some((start, end, _)) = trimmed_selection(&doc.text, start, end)
+        {
             spans.push((start, end));
         }
     }
     if spans.is_empty() {
         if let Some(model) = doc.model.as_ref() {
-            if let Some(analysis) = &model.analysis {
-                for expr in &analysis.exprs {
-                    if expr.start <= offset && offset <= expr.end {
-                        spans.push((expr.start, expr.end));
-                    }
-                }
-            }
-            if spans.is_empty() {
-                // Tokens and access chains around the caret.
-                for (index, token) in doc.index.tokens.iter().enumerate() {
-                    if token.start <= offset && offset <= token.end {
-                        let mut start = token.start;
-                        let mut end = token.end;
-                        // Extend to the right through member accesses and calls.
-                        let mut cursor = index;
-                        while cursor + 1 < doc.index.tokens.len() {
-                            let next = doc.index.tokens[cursor + 1];
-                            if next.kind == TokKind::Dot && cursor + 2 < doc.index.tokens.len() {
-                                end = doc.index.tokens[cursor + 2].end;
-                                cursor += 2;
-                                if cursor + 1 < doc.index.tokens.len()
-                                    && doc.index.tokens[cursor + 1].kind == TokKind::LParen
-                                {
-                                    if let Some(close) =
-                                        matching_paren(&doc.index.tokens, cursor + 1)
-                                    {
-                                        end = doc.index.tokens[close].end;
-                                        cursor = close;
-                                    }
-                                }
-                            } else if next.kind == TokKind::LParen && offset < next.start {
-                                break;
-                            } else {
-                                break;
-                            }
-                        }
-                        // Extend to the left across a receiver chain.
-                        let mut before = index;
-                        while before >= 2
-                            && doc.index.tokens[before - 1].kind == TokKind::Dot
-                            && doc.index.tokens[before - 2].kind == TokKind::Ident
-                        {
-                            start = doc.index.tokens[before - 2].start;
-                            before -= 2;
-                        }
-                        spans.push((start, end));
-                        break;
-                    }
-                }
-            }
-            if command == "extractMethod" && spans.is_empty() {
-                let line_start = doc.text[..offset].rfind('\n').map_or(0, |i| i + 1);
-                let line_end = doc.text[offset..]
-                    .find('\n')
-                    .map_or(doc.text.len(), |i| offset + i);
-                let trimmed_start = doc.text[line_start..line_end]
-                    .find(|ch: char| !ch.is_whitespace())
-                    .map_or(line_start, |i| line_start + i);
-                spans.push((trimmed_start, line_end));
-            }
+            spans = super::infer_expression_spans(&doc.text, model, offset, command);
         }
         if spans.is_empty() {
+            // Tokens and access chains around the caret.
+            for (index, token) in doc.index.tokens.iter().enumerate() {
+                if token.start <= offset && offset <= token.end {
+                    let mut start = token.start;
+                    let mut end = token.end;
+                    let mut cursor = index;
+                    while cursor + 1 < doc.index.tokens.len() {
+                        let next = doc.index.tokens[cursor + 1];
+                        if next.kind == TokKind::Dot && cursor + 2 < doc.index.tokens.len() {
+                            end = doc.index.tokens[cursor + 2].end;
+                            cursor += 2;
+                            if cursor + 1 < doc.index.tokens.len()
+                                && doc.index.tokens[cursor + 1].kind == TokKind::LParen
+                            {
+                                if let Some(close) = matching_paren(&doc.index.tokens, cursor + 1) {
+                                    end = doc.index.tokens[close].end;
+                                    cursor = close;
+                                }
+                            }
+                        } else if next.kind == TokKind::LParen && offset < next.start {
+                            break;
+                        } else {
+                            break;
+                        }
+                    }
+                    let mut before = index;
+                    while before >= 2
+                        && doc.index.tokens[before - 1].kind == TokKind::Dot
+                        && doc.index.tokens[before - 2].kind == TokKind::Ident
+                    {
+                        start = doc.index.tokens[before - 2].start;
+                        before -= 2;
+                    }
+                    spans.push((start, end));
+                    break;
+                }
+            }
+        }
+        if spans.is_empty() && command == "extractMethod" {
             let line_start = doc.text[..offset].rfind('\n').map_or(0, |i| i + 1);
             let line_end = doc.text[offset..]
                 .find('\n')
                 .map_or(doc.text.len(), |i| offset + i);
-            spans.push((line_start, line_end));
+            if let Some((start, end, _)) = trimmed_selection(&doc.text, line_start, line_end) {
+                spans.push((start, end));
+            }
         }
     }
     let mut entries: Vec<Value> = Vec::new();
     let mut seen = Vec::new();
     spans.sort_by_key(|(start, end)| end.saturating_sub(*start));
-    // Also include parenthesised/whole-statement variants around the caret.
-    for (start, end) in spans {
-        if start >= end || end > doc.text.len() {
+    for (raw_start, raw_end) in spans {
+        if raw_start >= raw_end || raw_end > doc.text.len() {
             continue;
         }
-        let slice = &doc.text[start..end];
-        let trimmed = slice.trim();
-        if trimmed.is_empty() || trimmed.contains(';') && command != "extractMethod" {
+        let Some((start, end, trimmed)) = trimmed_selection(&doc.text, raw_start, raw_end) else {
+            continue;
+        };
+        if trimmed.contains(';') && command != "extractMethod" {
             continue;
         }
         if seen.contains(&(start, end)) {
@@ -992,28 +883,6 @@ pub(super) fn infer_selection(server: &mut Server, params: &Value) -> Value {
             "offset": utf16_offset(&doc.text, start),
             "length": doc.text[start..end].encode_utf16().count(),
         }));
-    }
-    // Always add the enclosing statement/line for extract method.
-    if command == "extractMethod" {
-        let line_start = doc.text[..offset].rfind('\n').map_or(0, |i| i + 1);
-        let line_end = doc.text[offset..]
-            .find('\n')
-            .map_or(doc.text.len(), |i| offset + i);
-        let trimmed_start = doc.text[line_start..line_end]
-            .find(|ch: char| !ch.is_whitespace())
-            .map_or(line_start, |i| line_start + i);
-        let trimmed_end = line_end
-            - doc.text[line_start..line_end]
-                .len()
-                .saturating_sub(doc.text[line_start..line_end].trim_end().len());
-        if trimmed_end > trimmed_start && !seen.contains(&(trimmed_start, trimmed_end)) {
-            let slice = &doc.text[trimmed_start..trimmed_end];
-            entries.push(json!({
-                "name": slice,
-                "offset": utf16_offset(&doc.text, trimmed_start),
-                "length": slice.encode_utf16().count(),
-            }));
-        }
     }
     Value::Array(entries)
 }
@@ -1100,10 +969,12 @@ pub(super) fn get_refactor_edit(
                 }
                 "extractConstant" => extract_constant_edits(&doc, model, start, end),
                 "extractMethod" => {
-                    let Some(signature) = enclosing_signature(model, start, end) else {
-                        return error_reply("The selection is not inside a method");
-                    };
-                    extract_method_edits(&doc, model, signature, start, end)
+                    super::extract_method(&doc.text, model, &doc.index.tokens, start, end).map(
+                        |result| ExtractResult {
+                            edits: result.edits,
+                            name: result.name,
+                        },
+                    )
                 }
                 _ => unreachable!(),
             };
@@ -1133,7 +1004,7 @@ pub(super) fn get_refactor_edit(
             }
         }
         "convertVariableToField" => {
-            let Some(offset) = doc.offset(&context) else {
+            let Some(offset) = context_offset(&doc, &context) else {
                 return error_reply("No position");
             };
             let Some(model) = doc.model.as_ref() else {
@@ -1165,6 +1036,21 @@ pub(super) fn get_refactor_edit(
         "changeSignature" => change_signature_edit(server, &doc, &arguments, &context),
         _ => error_reply("The refactoring is not supported"),
     }
+}
+
+fn context_offset(doc: &Snapshot, context: &Value) -> Option<usize> {
+    let start = doc.offset(context)?;
+    let end = context
+        .pointer("/range/end")
+        .and_then(|value| serde_json::from_value::<Position>(value.clone()).ok())
+        .map(|position| doc.lines.offset(&doc.text, position))
+        .unwrap_or(start);
+    if end > start
+        && let Some((trimmed, _, _)) = trimmed_selection(&doc.text, start, end)
+    {
+        return Some(trimmed);
+    }
+    Some(start)
 }
 
 fn trimmed_selection(text: &str, start: usize, end: usize) -> Option<(usize, usize, &str)> {
@@ -1288,7 +1174,7 @@ fn extract_interface_edit(
     let Some(model) = doc.model.as_ref() else {
         return error_reply("The document cannot be parsed");
     };
-    let Some(offset) = doc.offset(context) else {
+    let Some(offset) = context_offset(doc, context) else {
         return error_reply("No type here");
     };
     let Some(ty) = doc.enclosing_type(offset) else {
@@ -1900,7 +1786,7 @@ pub(super) fn change_signature_info(server: &mut Server, params: &Value) -> Valu
     let Some(doc) = snapshot(server, &uri) else {
         return error_reply("The document is not available");
     };
-    let Some(offset) = doc.offset(context) else {
+    let Some(offset) = context_offset(&doc, context) else {
         return error_reply("No position");
     };
     let Some(signature) = signature_at(&doc, offset) else {
@@ -2210,7 +2096,7 @@ fn change_signature_edit(
     let Some(model) = doc.model.as_ref() else {
         return error_reply("The document cannot be parsed");
     };
-    let Some(offset) = doc.offset(context) else {
+    let Some(offset) = context_offset(doc, context) else {
         return error_reply("No position");
     };
     let Some(signature) = signature_at(doc, offset) else {

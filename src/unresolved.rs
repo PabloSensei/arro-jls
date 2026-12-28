@@ -551,6 +551,13 @@ fn import_exists(index: &BuiltinIndex, import: &ImportInfo) -> bool {
         let Some((owner, member)) = import.path.rsplit_once('.') else {
             return false;
         };
+        // A source-only Kotlin/Groovy/Scala type is opaque: its static
+        // members are unknown, so a static import from it cannot be proven
+        // wrong. A compiled class of the same name takes precedence and is
+        // checked below.
+        if crate::foreign::has_type_fqn(owner) && index.find_fqn(owner).is_none() {
+            return true;
+        }
         let mut members: Option<Vec<crate::model::MemberType>> = None;
         if let Some(ty) = index.find_fqn(owner) {
             members = Some(index.all_members_of_loaded(&ty));
@@ -639,6 +646,13 @@ fn may_inherit_nested_types(model: &SemanticModel, offset: usize) -> bool {
             stack.extend(simple);
             continue;
         }
+        if crate::foreign::resolve_type_in_scope(&model.package, &model.import_decls, &name)
+            .is_some()
+            || crate::foreign::has_type_fqn(&name)
+        {
+            // A foreign source type is opaque; nested types may be inherited.
+            return true;
+        }
         if index.find_type(&name).is_some() {
             return true;
         }
@@ -660,7 +674,10 @@ fn followed_by_method_reference(tokens: &[Token], start: usize) -> bool {
 }
 
 fn type_exists(index: &BuiltinIndex, path: &str) -> bool {
-    if index.find_fqn(path).is_some() || semantic::has_type_fqn(path) {
+    if index.find_fqn(path).is_some()
+        || semantic::has_type_fqn(path)
+        || crate::foreign::has_type_fqn(path)
+    {
         return true;
     }
     nested_type_exists(index, path)

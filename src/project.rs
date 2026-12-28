@@ -124,17 +124,47 @@ struct ProjectFiles {
     catalogs: Vec<PathBuf>,
     locks: Vec<PathBuf>,
     source_roots: Vec<PathBuf>,
+    class_dirs: Vec<PathBuf>,
 }
 
 fn is_source_root_directory(path: &Path) -> bool {
-    [
-        "src/main/java",
-        "src/test/java",
-        "src/main/kotlin",
-        "src/test/kotlin",
-    ]
-    .iter()
-    .any(|suffix| path.ends_with(suffix))
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').collect();
+    if parts.len() < 3 {
+        return false;
+    }
+    let tail = &parts[parts.len() - 3..];
+    tail[0].eq_ignore_ascii_case("src")
+        && !tail[1].is_empty()
+        && ["java", "kotlin", "groovy", "scala"]
+            .iter()
+            .any(|lang| tail[2].eq_ignore_ascii_case(lang))
+}
+
+fn collect_build_class_dirs(build_dir: &Path, out: &mut Vec<PathBuf>) {
+    for relative in [
+        "classes/java/main",
+        "classes/java/test",
+        "classes/kotlin/main",
+        "classes/kotlin/test",
+        "classes/groovy/main",
+        "classes/groovy/test",
+        "classes/scala/main",
+        "classes/scala/test",
+    ] {
+        let path = build_dir.join(relative);
+        if path.is_dir() && !out.iter().any(|existing| existing == &path) {
+            out.push(path);
+        }
+    }
+    if build_dir.file_name().and_then(|name| name.to_str()) == Some("target") {
+        for relative in ["classes", "test-classes"] {
+            let path = build_dir.join(relative);
+            if path.is_dir() && !out.iter().any(|existing| existing == &path) {
+                out.push(path);
+            }
+        }
+    }
 }
 
 fn collect_project_files(root: &Path) -> ProjectFiles {
@@ -154,6 +184,9 @@ fn collect_project_files(root: &Path) -> ProjectFiles {
                 .and_then(|name| name.to_str())
                 .unwrap_or("");
             if path.is_dir() {
+                if name == "build" || name == "target" {
+                    collect_build_class_dirs(&path, &mut result.class_dirs);
+                }
                 if !SKIPPED_DIRS.contains(&name) {
                     if is_source_root_directory(&path) {
                         result.source_roots.push(path.clone());
@@ -1795,6 +1828,10 @@ fn detect_with(
         "src/test/java",
         "src/main/kotlin",
         "src/test/kotlin",
+        "src/main/groovy",
+        "src/test/groovy",
+        "src/main/scala",
+        "src/test/scala",
         "src",
     ] {
         let path = root.join(relative);
@@ -1807,6 +1844,12 @@ fn detect_with(
         "target/test-classes",
         "build/classes/java/main",
         "build/classes/java/test",
+        "build/classes/kotlin/main",
+        "build/classes/kotlin/test",
+        "build/classes/groovy/main",
+        "build/classes/groovy/test",
+        "build/classes/scala/main",
+        "build/classes/scala/test",
         "out/production/classes",
     ] {
         let path = root.join(relative);
@@ -1825,6 +1868,15 @@ fn detect_with(
             .any(|existing| existing == source_root)
         {
             config.source_roots.push(source_root.clone());
+        }
+    }
+    for class_dir in &project_files.class_dirs {
+        if !config
+            .class_dirs
+            .iter()
+            .any(|existing| existing == class_dir)
+        {
+            config.class_dirs.push(class_dir.clone());
         }
     }
     for jar in project_files.jars {

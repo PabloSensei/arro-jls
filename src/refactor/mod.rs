@@ -6,6 +6,10 @@ use super::*;
 
 mod classfile;
 pub(crate) use classfile::jdt_uri_for_fqn;
+mod extract;
+pub(crate) use extract::{
+    caret_selection, extract_method, has_expression_record, infer_expression_spans,
+};
 mod generate;
 mod misc;
 mod move_ref;

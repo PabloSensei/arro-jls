@@ -380,6 +380,7 @@ pub struct Universe {
     all_members_cache: HashMap<TypeId, Vec<ResolvedMember>>,
     resolve_cache: HashMap<String, String>,
     nested_cache: HashMap<(String, String), Option<String>>,
+    hierarchy_cache: HashMap<String, bool>,
     loading: HashSet<String>,
     pub doc_package: String,
 }
@@ -397,9 +398,46 @@ impl Universe {
             all_members_cache: HashMap::new(),
             resolve_cache: HashMap::new(),
             nested_cache: HashMap::new(),
+            hierarchy_cache: HashMap::new(),
             loading: HashSet::new(),
             doc_package: package.to_owned(),
         }
+    }
+
+    /// True when every class in the hierarchy of `key` is known from source,
+    /// workspace, classpath or JDK. A foreign source type has no compile-time
+    /// hierarchy here, so its hierarchy is unknown.
+    pub fn hierarchy_complete(&mut self, key: &str) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        if let Some(&cached) = self.hierarchy_cache.get(key) {
+            return cached;
+        }
+        let mut stack = vec![key.to_owned()];
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut complete = true;
+        while let Some(name) = stack.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let Some(info) = self.class_info(&name) else {
+                complete = false;
+                break;
+            };
+            if let Some(superclass) = info.superclass
+                && let Some(super_name) = types::class_name(superclass)
+            {
+                stack.push(super_name.to_string());
+            }
+            for interface in &info.interfaces {
+                if let Some(interface_name) = types::class_name(*interface) {
+                    stack.push(interface_name.to_string());
+                }
+            }
+        }
+        self.hierarchy_cache.insert(key.to_owned(), complete);
+        complete
     }
 
     pub fn add_doc_class(&mut self, info: ClassInfo) {
@@ -490,6 +528,9 @@ impl Universe {
         {
             return Some(canonical);
         }
+        if crate::foreign::has_type_fqn(written) {
+            return Some(written.to_owned());
+        }
         if let Some(key) = self.try_builtin_key(written) {
             return Some(key);
         }
@@ -507,7 +548,9 @@ impl Universe {
         {
             return Some(canonical);
         }
-        if crate::semantic::resolve_fqn_type(&candidate).is_some() {
+        if crate::semantic::resolve_fqn_type(&candidate).is_some()
+            || crate::foreign::has_type_fqn(&candidate)
+        {
             return Some(candidate);
         }
         let mut nested = outer.clone();
@@ -729,7 +772,9 @@ impl Universe {
             {
                 return Some(canonical);
             }
-            if crate::semantic::resolve_fqn_type(&candidate).is_some() {
+            if crate::semantic::resolve_fqn_type(&candidate).is_some()
+                || crate::foreign::has_type_fqn(&candidate)
+            {
                 return Some(candidate);
             }
             if !self.is_workspace_class(enclosing)
@@ -747,6 +792,11 @@ impl Universe {
             crate::semantic::resolve_type_in_scope(&ctx.package, &ctx.imports, written)
         {
             return Some(canonical);
+        }
+        if let Some(key) =
+            crate::foreign::resolve_type_in_scope(&ctx.package, &ctx.imports, written)
+        {
+            return Some(key);
         }
         if ctx.package != self.doc_package
             && let Some(key) = self.doc_top_level.get(written)
@@ -779,6 +829,9 @@ impl Universe {
                 {
                     return Some(canonical);
                 }
+                if crate::foreign::has_type_fqn(&import.path) {
+                    return Some(import.path.clone());
+                }
             }
         }
         let mut static_wildcard: Option<String> = None;
@@ -797,7 +850,9 @@ impl Universe {
                 crate::semantic::resolve_type_in_scope("", &[], &candidate)
             {
                 Some(canonical)
-            } else if crate::semantic::resolve_fqn_type(&candidate).is_some() {
+            } else if crate::semantic::resolve_fqn_type(&candidate).is_some()
+                || crate::foreign::has_type_fqn(&candidate)
+            {
                 Some(candidate)
             } else if let Some(key) = self.try_builtin_key(&candidate) {
                 Some(key)
@@ -1876,7 +1931,7 @@ impl Universe {
         if self.doc_classes.contains_key(key) || self.cache.contains_key(key) {
             return true;
         }
-        if crate::semantic::resolve_fqn_type(key).is_some() {
+        if crate::semantic::resolve_fqn_type(key).is_some() || crate::foreign::has_type_fqn(key) {
             return true;
         }
         self.lookup_builtin(key).is_some()
@@ -2158,6 +2213,11 @@ impl Universe {
                     }
                     return true;
                 }
+                if !self.hierarchy_complete(&from_class.name)
+                    || !self.hierarchy_complete(&to_class.name)
+                {
+                    return true;
+                }
                 for sup in self.supertype_closure(from) {
                     if let Some(sup_class) = types::class_of(sup)
                         && sup_class.name == to_class.name
@@ -2430,6 +2490,9 @@ impl Universe {
             self.is_raw_subtype_of(&a.name, &b.name) || self.is_raw_subtype_of(&b.name, &a.name);
         let a_info = self.class_info(&a.name);
         let b_info = self.class_info(&b.name);
+        if !self.hierarchy_complete(&a.name) || !self.hierarchy_complete(&b.name) {
+            return true;
+        }
         match (a_info, b_info) {
             (Some(a_info), Some(b_info)) => {
                 let a_interface = a_info.kind == SymbolKind::Interface;

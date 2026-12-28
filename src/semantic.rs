@@ -305,6 +305,7 @@ pub fn preferred_file_key_for_fqn(fqn: &str) -> Option<String> {
 /// Returns true when `fqn` names a type registered from the workspace.
 pub fn has_type_fqn(fqn: &str) -> bool {
     with_registry(|registry| Some(registry.by_fqn.contains_key(fqn))).unwrap_or(false)
+        || crate::foreign::has_type_fqn(fqn)
 }
 
 /// Computes the canonical package-qualified key for a type declared in a

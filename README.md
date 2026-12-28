@@ -232,6 +232,7 @@ Settings come from `initializationOptions` or `workspace/didChangeConfiguration`
 
 - **Not a compiler.** Some errors are missed, so no errors from arro-jls does not mean that the project compiles. Keep running your build.
 - **Gradle scripts are read as text.** Dependencies computed by build logic or added by plugins are not seen.
+- **Kotlin, Groovy and Scala** classes of the project are known by name. Their members are known once the project is built.
 - **Generated code** is seen only when its sources lie in a source folder of the project. Lombok is the exception.
 - **Debugger expressions** cannot contain lambdas or method references. Breakpoints inside lambdas work.
 - **Formatting** follows indentation, margins and import order of the project, not every option of other formatters.
@@ -258,6 +259,7 @@ The binary lands in `target/release`. The code is plain Rust with four direct de
 | `src/refactor/` | Refactorings, generated code and class outlines |
 | `src/formatter.rs`, `src/postfix.rs`, `src/inspections.rs` | Formatting, postfix templates, warnings |
 | `src/debug/` | The debug adapter and the connection to the JVM |
+| `src/foreign.rs` | Names declared in Kotlin, Groovy and Scala sources |
 | `src/lombok.rs` | Members that Lombok would generate |
 | `tests/` | Tests that talk to the server over LSP |
 

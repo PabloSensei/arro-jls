@@ -3784,6 +3784,9 @@ impl Engine<'_> {
         if !self.type_is_certain(receiver_ty) {
             return;
         }
+        if method.receiver.is_none() && self.static_import_from_opaque(&method.method.name) {
+            return;
+        }
         if matches!(
             method.receiver.as_deref(),
             Some(Expr::MethodCall(_) | Expr::NewClass(_))
@@ -4585,6 +4588,29 @@ impl Engine<'_> {
         }
     }
 
+    fn static_import_from_opaque(&mut self, name: &str) -> bool {
+        let imports = self.imports.clone();
+        for import in imports.iter() {
+            if !import.is_static {
+                continue;
+            }
+            let owner = if import.is_wildcard {
+                import.path.strip_suffix(".*")
+            } else if import.simple_name == name {
+                import.path.rsplit_once('.').map(|(owner, _)| owner)
+            } else {
+                None
+            };
+            let Some(owner) = owner else {
+                continue;
+            };
+            if crate::foreign::has_type_fqn(owner) && self.universe.class_info(owner).is_none() {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn check_unresolved_ident(&mut self, ident: &java_lang::Ident) {
         if ident
             .name
@@ -4595,6 +4621,9 @@ impl Engine<'_> {
             return;
         }
         if self.imports.iter().any(|import| import.is_wildcard) {
+            return;
+        }
+        if self.static_import_from_opaque(&ident.name) {
             return;
         }
         if self
@@ -8427,14 +8456,14 @@ impl Engine<'_> {
             return;
         }
         let left_unresolved_class = ty::class_of(left).is_some_and(|class_ty| {
-            !class_ty.name.contains('.')
-                && ty::prim_of(left).is_none()
-                && self.universe.class_info(&class_ty.name).is_none()
+            ty::prim_of(left).is_none()
+                && (self.universe.class_info(&class_ty.name).is_none()
+                    || !self.universe.hierarchy_complete(&class_ty.name))
         });
         let right_unresolved_class = ty::class_of(right).is_some_and(|class_ty| {
-            !class_ty.name.contains('.')
-                && ty::prim_of(right).is_none()
-                && self.universe.class_info(&class_ty.name).is_none()
+            ty::prim_of(right).is_none()
+                && (self.universe.class_info(&class_ty.name).is_none()
+                    || !self.universe.hierarchy_complete(&class_ty.name))
         });
         let operand_opaque = |ty_id: TypeId| {
             ty::is_unknown(ty_id)

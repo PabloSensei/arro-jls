@@ -251,6 +251,11 @@ struct WorkspaceFile {
     semantics: Option<Arc<SemanticModel>>,
 }
 
+struct ScanOutput {
+    files: Vec<WorkspaceFile>,
+    foreign: Vec<crate::foreign::ForeignFile>,
+}
+
 #[derive(Clone)]
 struct Location {
     uri: String,
@@ -621,8 +626,8 @@ pub struct Server {
     open: HashMap<String, Document>,
     root: Option<PathBuf>,
     files: Option<Vec<WorkspaceFile>>,
-    scan_receiver: Option<Receiver<Vec<WorkspaceFile>>>,
-    scanned_files: Option<Vec<WorkspaceFile>>,
+    scan_receiver: Option<Receiver<ScanOutput>>,
+    scanned_files: Option<ScanOutput>,
     hierarchical_symbols: bool,
     shutdown: bool,
     debug: bool,
@@ -798,7 +803,7 @@ impl Server {
             "textDocument/didChange" => self.did_change(&params, send),
             "textDocument/didClose" => self.did_close(&params, send),
             "textDocument/didSave" => self.did_save(&params),
-            "workspace/didChangeWatchedFiles" => self.did_change_watched_files(&params),
+            "workspace/didChangeWatchedFiles" => self.did_change_watched_files(&params, send),
             "workspace/didChangeConfiguration" => self.did_change_configuration(&params, send),
             "$/cancelRequest" => {}
             _ => {}
@@ -897,6 +902,9 @@ impl Server {
                     "registerOptions": {
                         "watchers": [
                             {"globPattern": "**/*.java", "kind": 7},
+                            {"globPattern": "**/*.kt", "kind": 7},
+                            {"globPattern": "**/*.groovy", "kind": 7},
+                            {"globPattern": "**/*.scala", "kind": 7},
                             {"globPattern": "**/pom.xml", "kind": 7},
                             {"globPattern": "**/build.gradle", "kind": 7},
                             {"globPattern": "**/build.gradle.kts", "kind": 7},
@@ -972,6 +980,7 @@ impl Server {
             params.get("initializationOptions").unwrap_or(&Value::Null),
         );
         crate::semantic::clear();
+        crate::foreign::clear();
         if let Some(root) = &self.root {
             crate::lombok::configure(root);
             let project = crate::project::detect(root);
@@ -1280,19 +1289,21 @@ impl Server {
         }
     }
 
-    fn did_change_watched_files(&mut self, params: &Value) {
+    fn did_change_watched_files(&mut self, params: &Value, send: &mut dyn FnMut(Value)) {
         self.code_lens_cache.clear();
         self.member_completion_cache.clear();
         let Some(changes) = params.get("changes").and_then(Value::as_array) else {
             self.files = None;
             self.scanned_files = None;
             crate::semantic::clear();
+            crate::foreign::clear();
             return;
         };
         if changes.is_empty() {
             self.files = None;
             self.scanned_files = None;
             crate::semantic::clear();
+            crate::foreign::clear();
             self.start_background_scan();
             return;
         }
@@ -1305,6 +1316,7 @@ impl Server {
             self.files = None;
             self.scanned_files = None;
             crate::semantic::clear();
+            crate::foreign::clear();
             if let Some(root) = &self.root {
                 let project = crate::project::detect(root);
                 crate::builtins::configure_external(&project);
@@ -1330,6 +1342,7 @@ impl Server {
             return;
         }
         let mut changed_files: Vec<(String, PathBuf)> = Vec::new();
+        let mut foreign_changed = false;
         for change in changes {
             let Some(uri) = change.get("uri").and_then(Value::as_str) else {
                 continue;
@@ -1337,10 +1350,23 @@ impl Server {
             let Some(path) = uri_to_path(uri) else {
                 continue;
             };
+            let deleted = change.get("type").and_then(Value::as_u64) == Some(3);
+            if crate::foreign::is_foreign_source(&path) {
+                if deleted {
+                    crate::foreign::remove_file(&path);
+                    foreign_changed = true;
+                } else if crate::foreign::is_source_path(&path) {
+                    match crate::foreign::scan_file(&path) {
+                        Some(file) => crate::foreign::upsert_file(file),
+                        None => crate::foreign::remove_file(&path),
+                    }
+                    foreign_changed = true;
+                }
+                continue;
+            }
             if open_paths.contains(&path) {
                 continue;
             }
-            let deleted = change.get("type").and_then(Value::as_u64) == Some(3);
             let old_uri = self
                 .files
                 .as_ref()
@@ -1386,6 +1412,18 @@ impl Server {
                 }
             }
             changed_files.push((uri.to_owned(), path));
+        }
+        if foreign_changed {
+            let open_uris: Vec<String> = self.open.keys().cloned().collect();
+            for open_uri in open_uris {
+                if let Some(document) = self.open.get_mut(&open_uri) {
+                    document.reparse_model();
+                }
+            }
+            self.publish_open_diagnostics(true, send);
+            if self.files.is_some() && self.settings.background_diagnostics {
+                self.start_background_full_diagnostics();
+            }
         }
         if self.settings.background_diagnostics {
             self.submit_background_files(changed_files);
@@ -1693,6 +1731,11 @@ impl Server {
                 target.detail = merge_member_detail(&target.detail, &detail);
             }
             return Some((target, range));
+        }
+        if let Some(target) =
+            self.resolve_foreign_target(uri, offset, qualified_type.as_deref(), token_range.clone())
+        {
+            return Some((target, token_range));
         }
         if let Some(model) = self
             .open
@@ -2232,6 +2275,105 @@ impl Server {
             is_builtin: false,
         };
         Some((target, token_range))
+    }
+
+    fn resolve_foreign_target(
+        &self,
+        uri: &str,
+        offset: usize,
+        qualified_type: Option<&str>,
+        _token_range: Range,
+    ) -> Option<Target> {
+        let document = self.open.get(uri)?;
+        let token_index = java::token_at(&document.index.tokens, &document.text, offset)?;
+        let token = document.index.tokens[token_index];
+        let name = java::token_text(&document.text, &token).to_owned();
+        let model = document.model.as_ref();
+        let package = model
+            .map(|model| model.package.as_str())
+            .unwrap_or(&document.index.package);
+        let imports: &[ImportInfo] = model
+            .map(|model| model.import_decls.as_slice())
+            .unwrap_or(&[]);
+        if let Some(import) = model.and_then(|model| {
+            model
+                .import_decls
+                .iter()
+                .find(|import| token.start >= import.span_start && token.end <= import.span_end)
+        }) {
+            if import.is_wildcard || import.is_module {
+                return None;
+            }
+            if !import.is_static {
+                let info = crate::foreign::lookup_type(&import.path)?;
+                return Some(foreign_type_target(info));
+            }
+            let (owner_path, member_name) = import.path.rsplit_once('.')?;
+            let statement = document.text.get(import.span_start..import.span_end)?;
+            let path_start = import.span_start + statement.find(&import.path)?;
+            let member_offset = import.path.rfind('.').map_or(0, |index| index + 1);
+            let member_token = token.start >= path_start + member_offset;
+            if member_token && name == member_name {
+                if compiled_type_exists(owner_path) {
+                    return None;
+                }
+                let info = crate::foreign::lookup_member(owner_path, member_name)?;
+                return Some(foreign_member_target(info));
+            }
+            if let Some(info) = crate::foreign::lookup_type(owner_path) {
+                return Some(foreign_type_target(info));
+            }
+            return None;
+        }
+        if let Some(base) = qualified_type {
+            let direct = format!("{base}.{name}");
+            if let Some(info) = crate::foreign::lookup_type(&direct) {
+                return Some(foreign_type_target(info));
+            }
+            if let Some(owner) = crate::foreign::resolve_type_in_scope(package, imports, base) {
+                let fqn = format!("{owner}.{name}");
+                if let Some(info) = crate::foreign::lookup_type(&fqn) {
+                    return Some(foreign_type_target(info));
+                }
+                if !compiled_type_exists(&owner)
+                    && let Some(info) = crate::foreign::lookup_member(&owner, &name)
+                {
+                    return Some(foreign_member_target(info));
+                }
+            }
+            if !compiled_type_exists(base)
+                && let Some(info) = crate::foreign::lookup_member(base, &name)
+            {
+                return Some(foreign_member_target(info));
+            }
+            return None;
+        }
+        for import in imports {
+            if !import.is_static {
+                continue;
+            }
+            let owner = if import.is_wildcard {
+                import.path.strip_suffix(".*")
+            } else if import.simple_name == name {
+                import.path.rsplit_once('.').map(|(owner, _)| owner)
+            } else {
+                None
+            };
+            let Some(owner) = owner else {
+                continue;
+            };
+            if !compiled_type_exists(owner)
+                && let Some(info) = crate::foreign::lookup_member(owner, &name)
+            {
+                return Some(foreign_member_target(info));
+            }
+        }
+        if let Some(fqn) = crate::foreign::resolve_type_in_scope(package, imports, &name)
+            && let Some(info) = crate::foreign::lookup_type(&fqn)
+        {
+            return Some(foreign_type_target(info));
+        }
+        None
     }
 
     fn hover(&mut self, params: &Value) -> Value {
@@ -3067,6 +3209,33 @@ impl Server {
                 }
             }
         }
+        let foreign = crate::foreign::snapshot();
+        for (ty, file) in foreign.types() {
+            if query.is_empty() || ty.name.to_lowercase().contains(&query) {
+                result.push(json!({
+                    "name": ty.name,
+                    "kind": ty.kind.lsp(),
+                    "location": {"uri": path_to_uri(&file.path), "range": ty.range},
+                    "containerName": ty.container
+                }));
+                if result.len() >= MAX_COMPLETION_ITEMS {
+                    return Value::Array(result);
+                }
+            }
+            for member in &ty.members {
+                if query.is_empty() || member.name.to_lowercase().contains(&query) {
+                    result.push(json!({
+                        "name": member.name,
+                        "kind": member.kind.lsp(),
+                        "location": {"uri": path_to_uri(&file.path), "range": member.range},
+                        "containerName": ty.name
+                    }));
+                    if result.len() >= MAX_COMPLETION_ITEMS {
+                        return Value::Array(result);
+                    }
+                }
+            }
+        }
         if raw_query
             .chars()
             .next()
@@ -3356,6 +3525,30 @@ impl Server {
                 {
                     item["additionalTextEdits"] = json!([edit]);
                 }
+            }
+        }
+        let foreign = crate::foreign::snapshot();
+        for (ty, _file) in foreign.types() {
+            if self.settings.type_is_filtered(&ty.package, &ty.name) {
+                continue;
+            }
+            let rank = self.settings.import_group_rank(&ty.package);
+            if !push_completion_item(
+                &mut items,
+                &mut seen,
+                &prefix_lower,
+                &ty.name,
+                completion_kind(ty.kind),
+                &ty.detail,
+                &format!("2{:02}", rank),
+            ) {
+                break;
+            }
+            if let Some(document) = self.open.get(&uri)
+                && let Some(edit) = import_additional_edit(document, &ty.fqn, &ty.name)
+                && let Some(item) = items.last_mut()
+            {
+                item["additionalTextEdits"] = json!([edit]);
             }
         }
         json!({"isIncomplete": false, "items": items})
@@ -3724,6 +3917,15 @@ impl Server {
                         }
                     }
                 }
+                let foreign = crate::foreign::snapshot();
+                for (ty, _file) in foreign.types() {
+                    if ty.package.is_empty() {
+                        continue;
+                    }
+                    if !types.iter().any(|(existing, _)| existing == &ty.fqn) {
+                        types.push((ty.fqn.clone(), ty.name.clone()));
+                    }
+                }
                 types
             } else {
                 Vec::new()
@@ -3807,14 +4009,40 @@ impl Server {
         }
 
         if allowed("refactor.inline")
-            && let Some(start) = params
+            && let Some(start_pos) = params
                 .pointer("/range/start")
                 .and_then(|value| serde_json::from_value::<Position>(value.clone()).ok())
         {
-            let offset = document.lines.offset(&document.text, start);
-            push_inline_variable_action(document, model, uri, offset, &mut actions);
-            push_inline_constant_action(document, model, uri, offset, &mut actions);
-            push_inline_method_action(document, model, uri, offset, &mut actions);
+            let start = document.lines.offset(&document.text, start_pos);
+            let end_pos = params
+                .pointer("/range/end")
+                .and_then(|value| serde_json::from_value::<Position>(value.clone()).ok())
+                .unwrap_or(start_pos);
+            let end = document.lines.offset(&document.text, end_pos).max(start);
+            let (inline_start, inline_end) = if start < end {
+                trimmed_selection(&document.text, start, end)
+                    .map(|(start, end, _)| (start, end))
+                    .unwrap_or((start, end))
+            } else {
+                (start, start)
+            };
+            push_inline_variable_action(
+                document,
+                model,
+                uri,
+                inline_start,
+                inline_end,
+                &mut actions,
+            );
+            push_inline_constant_action(
+                document,
+                model,
+                uri,
+                inline_start,
+                inline_end,
+                &mut actions,
+            );
+            push_inline_method_action(document, model, uri, inline_start, inline_end, &mut actions);
         }
 
         if allowed("quickfix") {
@@ -4784,6 +5012,12 @@ impl Server {
                 links.push(json!({
                     "range": range,
                     "target": file.uri,
+                    "tooltip": format!("Open {owner_fqn}")
+                }));
+            } else if let Some(info) = crate::foreign::lookup_type(owner_fqn) {
+                links.push(json!({
+                    "range": range,
+                    "target": path_to_uri(&info.path),
                     "tooltip": format!("Open {owner_fqn}")
                 }));
             } else if let Some(path) = crate::builtins::type_archive_path(owner_fqn) {
@@ -6198,6 +6432,35 @@ impl Server {
                             }
                         }
                     }
+                    if members.is_empty()
+                        && let Some(model) = &document.model
+                    {
+                        let foreign_fqn = crate::foreign::lookup_type(&type_name)
+                            .map(|info| info.fqn)
+                            .or_else(|| {
+                                crate::foreign::resolve_type_in_scope(
+                                    &model.package,
+                                    &model.import_decls,
+                                    base,
+                                )
+                            })
+                            .or_else(|| {
+                                if crate::foreign::has_type_fqn(base) {
+                                    Some(base.to_owned())
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(fqn) = foreign_fqn
+                            && !compiled_type_exists(&fqn)
+                        {
+                            for member in crate::foreign::members_for_fqn(&fqn) {
+                                if member.kind != SymbolKind::Constructor {
+                                    members.push((member.name, member.kind, member.detail));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -6426,8 +6689,9 @@ impl Server {
             .stack_size(32 * 1024 * 1024)
             .spawn(move || {
                 let mut files = Vec::new();
-                scan_root(&root, &mut files);
-                if sender.send(files).is_ok() {
+                let mut foreign = Vec::new();
+                scan_root(&root, &mut files, &mut foreign);
+                if sender.send(ScanOutput { files, foreign }).is_ok() {
                     let _ = events.send(Event::ScanReady);
                 }
             });
@@ -6436,11 +6700,11 @@ impl Server {
 
     fn workspace_files(&mut self) -> &[WorkspaceFile] {
         if self.files.is_none() {
-            let scanned = if let Some(files) = self.scanned_files.take() {
-                Some(files)
+            let scanned = if let Some(output) = self.scanned_files.take() {
+                Some(output)
             } else if let Some(receiver) = self.scan_receiver.take() {
                 match receiver.recv() {
-                    Ok(files) => Some(files),
+                    Ok(output) => Some(output),
                     Err(_) => {
                         self.start_background_scan();
                         self.scan_receiver
@@ -6451,30 +6715,45 @@ impl Server {
             } else {
                 None
             };
-            let files = scanned.unwrap_or_else(|| {
+            let output = scanned.unwrap_or_else(|| {
                 let mut files = Vec::new();
+                let mut foreign = Vec::new();
                 if let Some(root) = &self.root {
-                    scan_root(root, &mut files);
+                    scan_root(root, &mut files, &mut foreign);
                 }
-                files
+                ScanOutput { files, foreign }
             });
-            self.install_scanned_files(files);
+            self.install_scanned_files(output);
         }
         self.files.as_deref().unwrap_or(&[])
     }
 
-    fn install_scanned_files(&mut self, mut files: Vec<WorkspaceFile>) {
+    fn install_scanned_files(&mut self, output: ScanOutput) {
+        let ScanOutput {
+            mut files,
+            mut foreign,
+        } = output;
         // Files changed on disk while the scan was running may have been read
         // before or during the write; replace them with the current disk state.
         let dirty: Vec<PathBuf> = self.dirty_disk_paths.drain().collect();
         for path in dirty {
+            if crate::foreign::is_foreign_source(&path) {
+                foreign.retain(|file| file.path != path);
+                if crate::foreign::is_source_path(&path)
+                    && let Some(file) = crate::foreign::scan_file(&path)
+                {
+                    foreign.push(file);
+                }
+                continue;
+            }
             match scan_single_file(&path) {
                 Some(file) => upsert_workspace_file(&mut files, file),
                 None => files.retain(|file| file.path != path),
             }
         }
-        // Register closed-file semantics before re-parsing open documents
-        // so project-wide type inference can see them immediately.
+        // Register foreign source declarations and closed-file semantics before
+        // re-parsing open documents so project-wide type inference sees them.
+        crate::foreign::replace_all(foreign);
         let entries: Vec<(String, Arc<SemanticModel>)> = files
             .iter()
             .filter_map(|file| {
@@ -6594,12 +6873,12 @@ impl Server {
             && let Some(receiver) = self.scan_receiver.take()
         {
             match receiver.try_recv() {
-                Ok(files) => {
+                Ok(output) => {
                     // Register the scanned semantics, reparse open documents with
                     // project-wide types and publish their full diagnostics now:
                     // an editor that opened files right after `initialize` must
                     // not wait for its first request to see unresolved errors.
-                    self.install_scanned_files(files);
+                    self.install_scanned_files(output);
                     self.flush_pending_diagnostics(&mut |message| outgoing.push(message));
                 }
                 Err(mpsc::TryRecvError::Empty) => self.scan_receiver = Some(receiver),
@@ -6877,6 +7156,45 @@ fn resolve_builtin_imported(
     None
 }
 
+fn compiled_type_exists(fqn: &str) -> bool {
+    let index = builtins();
+    index.find_external_fqn(fqn).is_some() || index.find_fqn(fqn).is_some()
+}
+
+fn foreign_type_target(info: crate::foreign::ForeignTypeInfo) -> Target {
+    Target {
+        name: info.name,
+        kind: info.kind,
+        detail: info.detail,
+        uri: path_to_uri(&info.path),
+        path: Some(info.path),
+        name_range: info.range,
+        container: info.container,
+        package: info.package,
+        owner_range: None,
+        search_range: None,
+        local_decl: None,
+        is_builtin: false,
+    }
+}
+
+fn foreign_member_target(info: crate::foreign::ForeignMemberInfo) -> Target {
+    Target {
+        name: info.name,
+        kind: info.kind,
+        detail: info.detail,
+        uri: path_to_uri(&info.path),
+        path: Some(info.path),
+        name_range: info.range,
+        container: Some(info.owner_name),
+        package: info.package,
+        owner_range: None,
+        search_range: None,
+        local_decl: None,
+        is_builtin: false,
+    }
+}
+
 fn resolve_builtin_target(
     name: &str,
     qualified_type: Option<&str>,
@@ -6905,23 +7223,33 @@ fn static_import_completion_items(model: &SemanticModel) -> Vec<(String, SymbolK
             continue;
         }
         if import.is_wildcard {
-            if let Some(owner) = import.path.strip_suffix(".*")
-                && let Some(ty) = index.find_fqn(owner)
-            {
-                for member in index.members_with_inherited(&ty.name) {
-                    if member.kind != SymbolKind::Constructor {
-                        members.push((member.name, member.kind, member.detail));
+            if let Some(owner) = import.path.strip_suffix(".*") {
+                if let Some(ty) = index.find_fqn(owner) {
+                    for member in index.members_with_inherited(&ty.name) {
+                        if member.kind != SymbolKind::Constructor {
+                            members.push((member.name, member.kind, member.detail));
+                        }
+                    }
+                } else {
+                    for member in crate::foreign::members_for_fqn(owner) {
+                        if member.kind != SymbolKind::Constructor {
+                            members.push((member.name, member.kind, member.detail));
+                        }
                     }
                 }
             }
-        } else if let Some((owner, member)) = import.path.rsplit_once('.')
-            && let Some(ty) = index.find_fqn(owner)
-            && let Some(found) = index
-                .members_with_inherited(&ty.name)
-                .into_iter()
-                .find(|candidate| candidate.name == member)
-        {
-            members.push((found.name, found.kind, found.detail));
+        } else if let Some((owner, member)) = import.path.rsplit_once('.') {
+            if let Some(ty) = index.find_fqn(owner) {
+                if let Some(found) = index
+                    .members_with_inherited(&ty.name)
+                    .into_iter()
+                    .find(|candidate| candidate.name == member)
+                {
+                    members.push((found.name, found.kind, found.detail));
+                }
+            } else if let Some(found) = crate::foreign::lookup_member(owner, member) {
+                members.push((found.name, found.kind, found.detail));
+            }
         }
     }
     members
@@ -8036,6 +8364,28 @@ fn import_completion_for(is_static: bool, typed: &str, files: &[WorkspaceFile]) 
                     }
                 }
             }
+            if index.find_fqn(owner_part).is_none() {
+                for member in crate::foreign::members_for_fqn(owner_part) {
+                    if member.kind == SymbolKind::Constructor {
+                        continue;
+                    }
+                    let label = format!("{owner_part}.{}", member.name);
+                    if !member.name.to_lowercase().starts_with(&prefix_lower)
+                        || !seen.insert(label.clone())
+                    {
+                        continue;
+                    }
+                    items.push(json!({
+                        "label": label,
+                        "kind": completion_kind(member.kind),
+                        "detail": member.detail,
+                        "sortText": format!("0{}", member.name)
+                    }));
+                    if items.len() >= MAX_COMPLETION_ITEMS {
+                        break;
+                    }
+                }
+            }
         }
     } else {
         let prefix = typed.replace('*', "");
@@ -8072,6 +8422,28 @@ fn import_completion_for(is_static: bool, typed: &str, files: &[WorkspaceFile]) 
                     "kind": completion_kind(symbol.kind),
                     "detail": "workspace",
                     "sortText": format!("1{}", symbol.name)
+                }));
+                if items.len() >= MAX_COMPLETION_ITEMS {
+                    break;
+                }
+            }
+        }
+        // Source-only Kotlin/Groovy/Scala types from the workspace.
+        if items.len() < MAX_COMPLETION_ITEMS {
+            let foreign = crate::foreign::snapshot();
+            for (ty, _file) in foreign.types() {
+                if ty.package.is_empty() {
+                    continue;
+                }
+                let fqn = ty.fqn.as_str();
+                if !fqn.starts_with(&prefix) || !seen.insert(fqn.to_owned()) {
+                    continue;
+                }
+                items.push(json!({
+                    "label": fqn,
+                    "kind": completion_kind(ty.kind),
+                    "detail": "workspace",
+                    "sortText": format!("1{}", ty.name)
                 }));
                 if items.len() >= MAX_COMPLETION_ITEMS {
                     break;
@@ -8212,6 +8584,14 @@ fn push_extract_actions(
     end: usize,
     actions: &mut Vec<Value>,
 ) {
+    let (start, end) = if start == end {
+        match refactor::caret_selection(&document.text, model, start) {
+            Some(span) => span,
+            None => return,
+        }
+    } else {
+        (start, end)
+    };
     let Some((start, end, trimmed)) = trimmed_selection(&document.text, start, end) else {
         return;
     };
@@ -8220,14 +8600,13 @@ fn push_extract_actions(
             document, model, uri, start, end, trimmed, literal_ty, actions,
         );
     }
-    let Some(signature) = model.signatures.iter().find(|signature| {
+    let inside_body = model.signatures.iter().any(|signature| {
         signature
             .body_span
             .is_some_and(|(body_start, body_end)| start >= body_start && end <= body_end)
-    }) else {
-        return;
-    };
-    if !trimmed.contains('\n')
+    });
+    if inside_body
+        && !trimmed.contains('\n')
         && !trimmed.contains(';')
         && !trimmed.contains('{')
         && !trimmed.contains('}')
@@ -8235,14 +8614,14 @@ fn push_extract_actions(
     {
         push_extract_variable(document, uri, start, end, trimmed, actions);
     }
-    if (trimmed.ends_with(';') || trimmed.ends_with('}'))
-        && !["return", "throw", "break", "continue", "yield"]
-            .iter()
-            .any(|keyword| contains_identifier(trimmed, keyword))
+    if let Ok(result) =
+        refactor::extract_method(&document.text, model, &document.index.tokens, start, end)
     {
-        push_extract_method(
-            document, model, uri, signature, start, end, trimmed, actions,
-        );
+        actions.push(json!({
+            "title": format!("Extract method '{}'", result.name),
+            "kind": "refactor.extract.function",
+            "edit": multi_edit_for_uri(uri, document, &result.edits)
+        }));
     }
 }
 
@@ -8354,105 +8733,38 @@ fn push_extract_constant(
     }));
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_extract_method(
-    document: &Document,
-    model: &SemanticModel,
-    uri: &str,
-    signature: &crate::model::SignatureInfo,
+fn declaration_statement_selected(
+    text: &str,
+    decl: &crate::model::VarDeclSite,
     start: usize,
     end: usize,
-    trimmed: &str,
-    actions: &mut Vec<Value>,
-) {
-    let text = &document.text;
-    let mut locals: Vec<&crate::model::LocalSymbol> = Vec::new();
-    for local in &model.locals {
-        if local.scope_start <= start
-            && end <= local.scope_end
-            && contains_identifier(trimmed, &local.name)
-            && !identifier_modified(trimmed, &local.name)
-            && !locals.iter().any(|existing| existing.name == local.name)
-        {
-            if local.type_display.is_empty() || local.type_display == "var" {
-                return;
-            }
-            locals.push(local);
-        }
+) -> bool {
+    if start >= end {
+        return false;
     }
-    locals.sort_by_key(|local| local.name_start);
-    let Some(owner) = model
-        .types
-        .iter()
-        .find(|ty| ty.name == signature.owner && ty.span_start <= start && start <= ty.span_end)
-    else {
-        return;
-    };
-    let Some(close_brace) = text[..owner.span_end.min(text.len())].rfind('}') else {
-        return;
-    };
-    let close_line_start = text[..close_brace].rfind('\n').map_or(0, |index| index + 1);
-    let close_indent: String = text[close_line_start..close_brace]
-        .chars()
-        .take_while(|ch| *ch == ' ' || *ch == '\t')
-        .collect();
-    let member_indent = format!("{close_indent}    ");
-    let body_indent = format!("{member_indent}    ");
-    let original_line_start = text[..start].rfind('\n').map_or(0, |index| index + 1);
-    let original_indent: String = text[original_line_start..]
-        .chars()
-        .take_while(|ch| *ch == ' ' || *ch == '\t')
-        .collect();
-    let mut body_lines = Vec::new();
-    for (index, line) in trimmed.lines().enumerate() {
-        if index == 0 {
-            body_lines.push(format!("{body_indent}{line}"));
-        } else if line.trim().is_empty() {
-            body_lines.push(String::new());
-        } else {
-            let rest = line.strip_prefix(original_indent.as_str()).unwrap_or(line);
-            body_lines.push(format!("{body_indent}{rest}"));
-        }
-    }
-    let name = unique_generated_name(text, "extracted");
-    let params: Vec<String> = locals
-        .iter()
-        .map(|local| format!("{} {}", local.type_display, local.name))
-        .collect();
-    let args: Vec<&str> = locals.iter().map(|local| local.name.as_str()).collect();
-    let static_kw = if signature.is_static { "static " } else { "" };
-    let header = format!(
-        "{member_indent}private {static_kw}void {name}({}) {{",
-        params.join(", ")
-    );
-    let method_body = format!("{header}\n{}\n{member_indent}}}\n", body_lines.join("\n"));
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    if text[close_line_start..close_brace].trim().is_empty() {
-        edits.push((close_line_start, close_line_start, method_body));
-    } else {
-        edits.push((close_brace, close_brace, format!("\n{method_body}")));
-    }
-    edits.push((start, end, format!("{name}({});", args.join(", "))));
-    actions.push(json!({
-        "title": format!("Extract method '{name}'"),
-        "kind": "refactor.extract.function",
-        "edit": multi_edit_for_uri(uri, document, &edits)
-    }));
+    let line_start = text[..decl.type_start.min(text.len())]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    start >= line_start
+        && start <= decl.name_end
+        && end >= decl.name_start
+        && (start <= decl.type_start || (start >= decl.name_start && start <= decl.name_end))
 }
 
 fn push_inline_variable_action(
     document: &Document,
     model: &SemanticModel,
     uri: &str,
-    offset: usize,
+    start: usize,
+    end: usize,
     actions: &mut Vec<Value>,
 ) {
     let text = &document.text;
-    let Some(decl) = model
-        .var_decls
-        .iter()
-        .find(|decl| !decl.is_field && offset >= decl.name_start && offset <= decl.name_end)
-    else {
+    let Some(decl) = model.var_decls.iter().find(|decl| {
+        !decl.is_field
+            && ((start == end && start >= decl.name_start && start <= decl.name_end)
+                || declaration_statement_selected(text, decl, start, end))
+    }) else {
         return;
     };
     let Some((init_start, init_end)) = decl.init_span else {
@@ -8556,15 +8868,16 @@ fn push_inline_constant_action(
     document: &Document,
     model: &SemanticModel,
     uri: &str,
-    offset: usize,
+    start: usize,
+    end: usize,
     actions: &mut Vec<Value>,
 ) {
     let text = &document.text;
-    let Some(decl) = model
-        .var_decls
-        .iter()
-        .find(|decl| decl.is_field && offset >= decl.name_start && offset <= decl.name_end)
-    else {
+    let Some(decl) = model.var_decls.iter().find(|decl| {
+        decl.is_field
+            && ((start == end && start >= decl.name_start && start <= decl.name_end)
+                || declaration_statement_selected(text, decl, start, end))
+    }) else {
         return;
     };
     let Some((init_start, init_end)) = decl.init_span else {
@@ -8679,13 +8992,20 @@ fn push_inline_method_action(
     model: &SemanticModel,
     uri: &str,
     offset: usize,
+    selection_end: usize,
     actions: &mut Vec<Value>,
 ) {
     let text = &document.text;
     let Some(call) = model.calls.iter().find(|call| {
-        !call.is_constructor
-            && offset >= call.name_start
-            && offset <= call.paren_end.max(call.name_end)
+        if call.is_constructor {
+            return false;
+        }
+        let call_end = call.paren_end.max(call.name_end);
+        if selection_end > offset {
+            offset <= call.name_start && call_end <= selection_end
+        } else {
+            offset >= call.name_start && offset <= call_end
+        }
     }) else {
         return;
     };
@@ -11407,8 +11727,13 @@ fn scan_single_file(path: &Path) -> Option<WorkspaceFile> {
     ))
 }
 
-fn scan_root(root: &Path, out: &mut Vec<WorkspaceFile>) {
+fn scan_root(
+    root: &Path,
+    out: &mut Vec<WorkspaceFile>,
+    foreign_out: &mut Vec<crate::foreign::ForeignFile>,
+) {
     let mut paths = Vec::new();
+    let mut foreign_paths = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -11448,60 +11773,72 @@ fn scan_root(root: &Path, out: &mut Vec<WorkspaceFile>) {
                 } else {
                     stack.push(path);
                 }
-            } else if file_type.is_file() && name.ends_with(".java") && name != "module-info.java" {
-                paths.push(path);
+            } else if file_type.is_file() {
+                if name.ends_with(".java") && name != "module-info.java" {
+                    paths.push(path);
+                } else if crate::foreign::is_foreign_source(&path)
+                    && crate::foreign::is_source_path(&path)
+                {
+                    foreign_paths.push(path);
+                }
             }
         }
     }
     paths.sort();
+    foreign_paths.sort();
     if paths.len() < 32 {
         for path in paths {
             if let Some(workspace_file) = scan_single_file(&path) {
                 out.push(workspace_file);
             }
         }
-        return;
-    }
-    let workers = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1)
-        .min(8)
-        .min(paths.len());
-    if workers <= 1 {
-        for path in paths {
-            if let Some(workspace_file) = scan_single_file(&path) {
-                out.push(workspace_file);
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(paths.len());
+        if workers <= 1 {
+            for path in paths {
+                if let Some(workspace_file) = scan_single_file(&path) {
+                    out.push(workspace_file);
+                }
+            }
+        } else {
+            let chunk_size = paths.len().div_ceil(workers);
+            let batches: Vec<Vec<WorkspaceFile>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = paths
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        std::thread::Builder::new()
+                            .name("arro-index".to_owned())
+                            .stack_size(32 * 1024 * 1024)
+                            .spawn_scoped(scope, move || {
+                                let mut files = Vec::new();
+                                for path in chunk {
+                                    if let Some(workspace_file) = scan_single_file(path) {
+                                        files.push(workspace_file);
+                                    }
+                                }
+                                files
+                            })
+                            .expect("spawn index worker")
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap_or_default())
+                    .collect()
+            });
+            for batch in batches {
+                out.extend(batch);
             }
         }
-        return;
     }
-    let chunk_size = paths.len().div_ceil(workers);
-    let batches: Vec<Vec<WorkspaceFile>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = paths
-            .chunks(chunk_size)
-            .map(|chunk| {
-                std::thread::Builder::new()
-                    .name("arro-index".to_owned())
-                    .stack_size(32 * 1024 * 1024)
-                    .spawn_scoped(scope, move || {
-                        let mut files = Vec::new();
-                        for path in chunk {
-                            if let Some(workspace_file) = scan_single_file(path) {
-                                files.push(workspace_file);
-                            }
-                        }
-                        files
-                    })
-                    .expect("spawn index worker")
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap_or_default())
-            .collect()
-    });
-    for batch in batches {
-        out.extend(batch);
+    for path in foreign_paths {
+        if let Some(file) = crate::foreign::scan_file(&path) {
+            foreign_out.push(file);
+        }
     }
 }
 

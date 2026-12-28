@@ -86,6 +86,11 @@ pub struct CallRecord {
     pub is_varargs: bool,
     pub is_static: bool,
     pub signature_from_member_params: bool,
+    /// Checked exception types the resolved call may throw, after generic
+    /// substitution. Empty for unresolved calls and unchecked exceptions.
+    pub checked_throws: Vec<TypeId>,
+    /// Innermost enclosing lambda span when the call was recorded.
+    pub enclosing_lambda: Option<(usize, usize)>,
 }
 
 impl CallRecord {
@@ -127,6 +132,10 @@ pub struct ExprTypeRecord {
     pub end: usize,
     pub ty: TypeId,
     pub is_type: bool,
+    /// True when the expression is evaluated in a static context (static
+    /// method/initializer, static field initializer, or constructor arguments
+    /// before an explicit this/super call).
+    pub static_context: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -174,6 +183,7 @@ struct Engine<'a> {
     counter: usize,
     budget: u32,
     in_static: bool,
+    in_explicit_ctor_args: bool,
     branch_depth: u32,
     final_context_owner: Option<String>,
     lambda_stack: Vec<java_lang::Span>,
@@ -229,6 +239,7 @@ pub fn analyze(
         counter: 0,
         budget: 50_000,
         in_static: false,
+        in_explicit_ctor_args: false,
         branch_depth: 0,
         final_context_owner: None,
         lambda_stack: Vec::new(),
@@ -3933,6 +3944,7 @@ impl Engine<'_> {
             end: e,
             ty: ty_id,
             is_type,
+            static_context: self.in_static || self.in_explicit_ctor_args,
         });
     }
 
@@ -5453,6 +5465,8 @@ impl Engine<'_> {
                             .unwrap_or_default(),
                     )
                 };
+            let checked_throws = self.checked_throws_for(chosen_member.as_ref(), &method_subst);
+            let enclosing_lambda = self.enclosing_lambda_span();
             self.analysis.calls.push(CallRecord {
                 name: owner_name.clone(),
                 name_start: s,
@@ -5478,6 +5492,8 @@ impl Engine<'_> {
                 is_varargs,
                 is_static,
                 signature_from_member_params: false,
+                checked_throws,
+                enclosing_lambda,
             });
         }
         if let Some(body) = &new_class.body {
@@ -5530,6 +5546,19 @@ impl Engine<'_> {
     }
 
     fn handle_explicit_constructor(
+        &mut self,
+        call: &java_lang::ast::ExplicitConstructorCall,
+        owner_key: &str,
+        info: &ClassInfo,
+        owner_ty: TypeId,
+    ) {
+        let saved = self.in_explicit_ctor_args;
+        self.in_explicit_ctor_args = true;
+        self.handle_explicit_constructor_inner(call, owner_key, info, owner_ty);
+        self.in_explicit_ctor_args = saved;
+    }
+
+    fn handle_explicit_constructor_inner(
         &mut self,
         call: &java_lang::ast::ExplicitConstructorCall,
         owner_key: &str,
@@ -5654,6 +5683,8 @@ impl Engine<'_> {
         let (ps, pe) = self.mapped(paren_span.0.start(), paren_span.1.end());
         let signature = member_constructor_signature_stored(member, return_ty);
         if self.record && !self.synthetic(name_span.start(), name_span.end()) {
+            let checked_throws = self.checked_throws_for(Some(member), &chosen.method_subst);
+            let enclosing_lambda = self.enclosing_lambda_span();
             self.analysis.calls.push(CallRecord {
                 name: owner_name.clone(),
                 name_start: s,
@@ -5679,6 +5710,8 @@ impl Engine<'_> {
                 is_varargs: member.member.is_varargs,
                 is_static: false,
                 signature_from_member_params: false,
+                checked_throws,
+                enclosing_lambda,
             });
         }
     }
@@ -5709,6 +5742,59 @@ impl Engine<'_> {
             }
             ty::class(target_key, Vec::new())
         }
+    }
+
+    fn checked_throws_for(
+        &mut self,
+        chosen: Option<&ResolvedMember>,
+        method_subst: &Subst,
+    ) -> Vec<TypeId> {
+        let Some(member) = chosen else {
+            return Vec::new();
+        };
+        let generic = !member.member.type_params.is_empty();
+        let mut out: Vec<TypeId> = Vec::new();
+        for &thrown in &member.member.throws {
+            let substituted =
+                ty::substitute(ty::substitute(thrown, &member.class_subst), method_subst);
+            if ty::is_unknown(substituted) {
+                continue;
+            }
+            if generic
+                && ty::class_name(substituted).is_some_and(|name| {
+                    matches!(name.as_ref(), "java.lang.Throwable" | "java.lang.Exception")
+                })
+            {
+                continue;
+            }
+            let Some(class_ty) = ty::class_of(substituted) else {
+                continue;
+            };
+            if self.universe.class_info(&class_ty.name).is_none() {
+                continue;
+            }
+            let throwable = ty::class("java.lang.Throwable", Vec::new());
+            if !self.universe.is_subtype(substituted, throwable) {
+                continue;
+            }
+            let runtime = ty::class("java.lang.RuntimeException", Vec::new());
+            let error = ty::class("java.lang.Error", Vec::new());
+            if self.universe.is_subtype(substituted, runtime)
+                || self.universe.is_subtype(substituted, error)
+            {
+                continue;
+            }
+            if !out.contains(&substituted) {
+                out.push(substituted);
+            }
+        }
+        out
+    }
+
+    fn enclosing_lambda_span(&self) -> Option<(usize, usize)> {
+        self.lambda_stack
+            .last()
+            .map(|span| self.mapped(span.start(), span.end()))
     }
 
     fn record_call(
@@ -5780,6 +5866,8 @@ impl Engine<'_> {
         } else {
             String::new()
         };
+        let checked_throws = self.checked_throws_for(chosen.as_ref(), &method_subst);
+        let enclosing_lambda = self.enclosing_lambda_span();
         self.analysis.calls.push(CallRecord {
             name: call.method.name.clone(),
             name_start: s,
@@ -5805,6 +5893,8 @@ impl Engine<'_> {
             is_varargs,
             is_static,
             signature_from_member_params,
+            checked_throws,
+            enclosing_lambda,
         });
     }
 }
@@ -6565,6 +6655,7 @@ impl Engine<'_> {
                     return ty::unknown();
                 }
                 let lowers = ty::var_lower(var);
+                let has_unknown_lower = lowers.iter().any(|&lower| ty::is_unknown(lower));
                 let mut resolved_lowers = Vec::new();
                 let mut pending_outer: Vec<TypeVarId> = Vec::new();
                 for lower in lowers {
@@ -6621,7 +6712,9 @@ impl Engine<'_> {
                         return resolved;
                     }
                 }
-                let resolved = if !resolved_lowers.is_empty() {
+                let resolved = if has_unknown_lower && resolved_lowers.is_empty() {
+                    ty::unknown()
+                } else if !resolved_lowers.is_empty() {
                     let lub = self.universe.lub(&resolved_lowers);
                     if ty::is_null(lub) || ty::is_unknown(lub) {
                         ty::root_object()
@@ -6783,7 +6876,22 @@ impl Engine<'_> {
         }
         let from_ty = ty::get(from);
         let to_ty = ty::get(to);
-        if matches!(from_ty, ty::Ty::Unknown) || matches!(to_ty, ty::Ty::Unknown) {
+        if matches!(from_ty, ty::Ty::Unknown) {
+            if let ty::Ty::Var(v) = to_ty
+                && ty::is_inference_var(v)
+            {
+                // An unknown source makes the inferred variable unknown instead
+                // of letting it collapse to Object and causing false errors.
+                ty::add_lower_bound(v, from);
+            }
+            return true;
+        }
+        if matches!(to_ty, ty::Ty::Unknown) {
+            if let ty::Ty::Var(v) = from_ty
+                && ty::is_inference_var(v)
+            {
+                ty::add_lower_bound(v, to);
+            }
             return true;
         }
         if matches!(from_ty, ty::Ty::Void) || matches!(to_ty, ty::Ty::Void) {
@@ -7311,7 +7419,7 @@ impl Engine<'_> {
                     return true;
                 }
                 if let Some(class_ty) = ty::class_of(target_resolved)
-                    && self.universe.class_info(&class_ty.name).is_none()
+                    && !self.universe.hierarchy_complete(&class_ty.name)
                 {
                     self.push_scope(lambda.span.end());
                     self.walk_lambda_body_without_target(lambda);
@@ -7641,7 +7749,7 @@ impl Engine<'_> {
                     return true;
                 }
                 if let Some(class_ty) = ty::class_of(target_resolved)
-                    && self.universe.class_info(&class_ty.name).is_none()
+                    && !self.universe.hierarchy_complete(&class_ty.name)
                 {
                     return true;
                 }

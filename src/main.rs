@@ -9,6 +9,7 @@ mod compat;
 mod debug;
 mod definite;
 mod diagnostics;
+mod foreign;
 mod formatter;
 mod generate;
 mod inspections;
