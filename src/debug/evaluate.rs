@@ -25,6 +25,7 @@
 )]
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use java_lang::ast::{
@@ -32,7 +33,7 @@ use java_lang::ast::{
     Lit, Pattern, Stmt, Type, UnaryOp,
 };
 
-use super::oracle::{self, CallInfo, FieldInfo, Oracle};
+use super::oracle::{CallInfo, FieldInfo, Oracle};
 use super::protocol::Value as JValue;
 use super::session::{FrameRef, JdwpMethod, Session, descriptor_tag, jvm_type_to_name};
 use super::sources::class_name_of_signature;
@@ -42,7 +43,10 @@ const EXPR_SUFFIX: &str = "; } }";
 const STMT_PREFIX: &str = "class __ArroEval__ { void __m__() { ";
 const STMT_SUFFIX: &str = " } }";
 
-const EVAL_TIMEOUT: Duration = Duration::from_secs(8);
+pub(super) const EVAL_TIMEOUT: Duration = Duration::from_secs(8);
+
+pub(crate) mod lambda;
+pub(crate) use lambda::LambdaCache;
 
 #[derive(Clone, Debug, Default)]
 pub struct EvalContext {
@@ -146,7 +150,11 @@ struct Env<'a> {
     locals: HashMap<String, (i32, String)>,
     virtuals: HashMap<String, (JValue, String)>,
     pattern_vars: HashMap<String, JValue>,
-    oracle: Option<Oracle>,
+    oracle: Option<Arc<Oracle>>,
+    local_values: Option<HashMap<i32, JValue>>,
+    pub(super) expr_text: String,
+    statement_text: Option<String>,
+    statement_origin: usize,
     depth: u32,
 }
 
@@ -161,12 +169,17 @@ impl Session {
         if trimmed.is_empty() {
             return Err("empty expression".to_owned());
         }
-        let ctx = EvalContext::build(frame.source.clone());
+        let (expr, statements) = parse_eval_input_cached(self, trimmed)?;
+        let ctx = self.cached_eval_context(frame.source.as_deref());
+        let oracle = if expr.is_some() {
+            self.oracle_cache
+                .analyze_cached(frame.source.as_deref(), frame.line as i64, trimmed)
+        } else {
+            None
+        };
         let mut env = Env::new(self, thread_id, frame.clone(), ctx);
-        let (expr, statements) = parse_eval_input(trimmed)?;
-        if expr.is_some() {
-            env.oracle = oracle::analyze(frame.source.as_deref(), frame.line as i64, trimmed);
-        }
+        env.expr_text = trimmed.to_owned();
+        env.oracle = oracle;
         if let Some(expr) = expr {
             let resolved = env.eval(&expr)?;
             match resolved {
@@ -174,6 +187,8 @@ impl Session {
                 Resolved::Type(_) => Err("the expression names a type, not a value".to_owned()),
             }
         } else if let Some(statements) = statements {
+            env.statement_text = Some(trimmed.to_owned());
+            env.statement_origin = STMT_PREFIX.len();
             let mut last = JValue::Void;
             for stmt in &statements {
                 last = env.eval_statement(stmt)?;
@@ -182,6 +197,35 @@ impl Session {
         } else {
             Err("cannot parse expression".to_owned())
         }
+    }
+
+    fn cached_eval_context(&mut self, source: Option<&std::path::Path>) -> EvalContext {
+        let Some(path) = source else {
+            return EvalContext::default();
+        };
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return EvalContext::default();
+        };
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let length = metadata.len();
+        if let Some((cached_modified, cached_length, context)) = self.eval_context_cache.get(path)
+            && *cached_modified == modified
+            && *cached_length == length
+        {
+            return context.clone();
+        }
+        let context = EvalContext::build(Some(path.to_path_buf()));
+        if self.eval_context_cache.len() >= 16 {
+            self.eval_context_cache.clear();
+        }
+        self.eval_context_cache
+            .insert(path.to_path_buf(), (modified, length, context.clone()));
+        context
     }
 
     pub(crate) fn eval_condition(
@@ -276,6 +320,10 @@ impl<'a> Env<'a> {
             virtuals: HashMap::new(),
             pattern_vars: HashMap::new(),
             oracle: None,
+            local_values: None,
+            expr_text: String::new(),
+            statement_text: None,
+            statement_origin: 0,
             depth: 0,
         }
     }
@@ -298,6 +346,25 @@ impl<'a> Env<'a> {
         let start = self.relative_span(span)?;
         let end = span.end().checked_sub(EXPR_PREFIX.len())?;
         self.oracle.as_ref()?.expr_types.get(&(start, end)).cloned()
+    }
+
+    fn oracle_type_for_expr(&mut self, span: java_lang::Span) -> Option<String> {
+        if let Some(name) = self.oracle_type_of(span) {
+            return Some(name);
+        }
+        let text = self.statement_text.as_deref()?;
+        let start = span.start().checked_sub(self.statement_origin)?;
+        let end = span.end().checked_sub(self.statement_origin)?;
+        let snippet = text.get(start..end)?.trim();
+        if snippet.is_empty() {
+            return None;
+        }
+        let oracle = self.session.oracle_cache.analyze_cached(
+            self.frame.source.as_deref(),
+            self.frame.line as i64,
+            snippet,
+        )?;
+        oracle.expr_types.get(&(0, snippet.len())).cloned()
     }
 
     fn read_oracle_field(
@@ -349,7 +416,7 @@ impl<'a> Env<'a> {
                 .map_err(|error| format!("cannot read field '{name}': {error}"))?;
             return Ok(values.pop().unwrap_or(JValue::Null));
         }
-        let Some(this) = self.session.frame_this_for(&self.frame) else {
+        let Some(this) = self.frame_this() else {
             return Err("there is no 'this' for the field".to_owned());
         };
         let mut current_id = this
@@ -641,7 +708,6 @@ impl<'a> Env<'a> {
         );
         self.session.eval_depth -= 1;
         self.session.suppress_events = self.session.eval_depth > 0;
-        self.session.refresh_frame_id(&mut self.frame);
         let (value, exception) = result?;
         if !matches!(exception, JValue::Null | JValue::Void) {
             let text = self
@@ -664,20 +730,27 @@ impl<'a> Env<'a> {
             Stmt::LocalVarDecl(decl) => {
                 let mut last = JValue::Void;
                 for declarator in &decl.declarators {
+                    let mut descriptor = match &decl.ty {
+                        java_lang::ast::LocalVarType::Type(ty) => {
+                            self.type_descriptor(ty).unwrap_or_default()
+                        }
+                        java_lang::ast::LocalVarType::Var(_) => String::new(),
+                    };
+                    for _ in &declarator.dims {
+                        descriptor = format!("[{descriptor}");
+                    }
                     let value = match &declarator.initializer {
-                        Some(expr) => match self.eval(expr)? {
-                            Resolved::Value(value) => value,
-                            Resolved::Type(_) => JValue::Null,
-                        },
+                        Some(expr) => {
+                            let expected = if descriptor.is_empty() {
+                                None
+                            } else {
+                                Some(descriptor.as_str())
+                            };
+                            self.eval_initializer_expr(expr, expected)?
+                        }
                         None => JValue::Null,
                     };
                     if let Some(name) = &declarator.name {
-                        let descriptor = match &decl.ty {
-                            java_lang::ast::LocalVarType::Type(ty) => {
-                                self.type_descriptor(ty).unwrap_or_default()
-                            }
-                            java_lang::ast::LocalVarType::Var(_) => String::new(),
-                        };
                         self.virtuals
                             .insert(name.name.clone(), (value.clone(), descriptor));
                     }
@@ -691,6 +764,42 @@ impl<'a> Env<'a> {
                     .to_owned(),
             ),
         }
+    }
+
+    fn eval_initializer_expr(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&str>,
+    ) -> Result<JValue, String> {
+        if let Some(descriptor) = expected
+            && descriptor.starts_with('[')
+            && let Expr::ArrayInit(init) = expr
+        {
+            return self.eval_array_init_expr(init, descriptor);
+        }
+        let value = match self.eval(expr)? {
+            Resolved::Value(value) => value,
+            Resolved::Type(_) => JValue::Null,
+        };
+        match expected {
+            Some(descriptor) if !descriptor.is_empty() => self.convert_value(&value, descriptor),
+            _ => Ok(value),
+        }
+    }
+
+    fn eval_array_init_expr(
+        &mut self,
+        init: &java_lang::ast::ArrayInitExpr,
+        array_desc: &str,
+    ) -> Result<JValue, String> {
+        let component = array_desc
+            .strip_prefix('[')
+            .ok_or_else(|| "an array initializer needs an array type".to_owned())?;
+        let mut values = Vec::with_capacity(init.elements.len());
+        for element in &init.elements {
+            values.push(self.eval_initializer_expr(element, Some(component))?);
+        }
+        self.create_array_from_values(component, &values)
     }
 
     fn eval_block(&mut self, block: &Block) -> Result<JValue, String> {
@@ -718,15 +827,13 @@ impl<'a> Env<'a> {
             Expr::Ident(ident) => self.eval_ident(&ident.name, Some(ident.span())),
             Expr::This(_) => {
                 let value = self
-                    .session
-                    .frame_this_for(&self.frame)
+                    .frame_this()
                     .ok_or_else(|| "there is no 'this' in this frame".to_owned())?;
                 Ok(Resolved::Value(value))
             }
             Expr::Super(_) => {
                 let value = self
-                    .session
-                    .frame_this_for(&self.frame)
+                    .frame_this()
                     .ok_or_else(|| "there is no 'super' in this frame".to_owned())?;
                 Ok(Resolved::Value(value))
             }
@@ -805,27 +912,22 @@ impl<'a> Env<'a> {
                     self.eval(&conditional.else_expr)?
                 };
                 if let Resolved::Value(value) = chosen {
-                    if let Some(name) = self.oracle_type_of(conditional.span()) {
-                        if let Some(descriptor) = primitive_descriptor(&name) {
-                            if !matches!(value, JValue::Void | JValue::Null) {
-                                let converted = self.convert_value(&value, descriptor)?;
-                                return Ok(Resolved::Value(converted));
-                            }
-                        }
+                    if let Some(name) = self.oracle_type_for_expr(conditional.span())
+                        && let Some(descriptor) = self.descriptor_from_type_name(&name)
+                        && !matches!(value, JValue::Void)
+                    {
+                        let converted = self.convert_value(&value, &descriptor)?;
+                        return Ok(Resolved::Value(converted));
                     }
                     Ok(Resolved::Value(value))
                 } else {
                     Ok(chosen)
                 }
             }
-            Expr::Lambda(_) => Err(
-                "lambdas are not supported in debugger expressions: a lambda body would need a class defined in the debuggee; call a method or evaluate the lambda's fields instead"
-                    .to_owned(),
-            ),
-            Expr::MethodRef(_) => Err(
-                "method references are not supported in debugger expressions: the functional object would need a class defined in the debuggee"
-                    .to_owned(),
-            ),
+            Expr::Lambda(lambda) => Ok(Resolved::Value(self.eval_lambda_expr(lambda)?)),
+            Expr::MethodRef(method_ref) => {
+                Ok(Resolved::Value(self.eval_method_ref_expr(method_ref)?))
+            }
             Expr::NewClass(new_class) => self.eval_new(new_class),
             Expr::ArrayNew(array_new) => self.eval_array_new(array_new),
             Expr::ArrayInit(_) => Err("an array initializer needs an array creation".to_owned()),
@@ -903,7 +1005,7 @@ impl<'a> Env<'a> {
                         values.into_iter().next().unwrap_or(JValue::Null),
                     ));
                 }
-                if let Some(this) = self.session.frame_this_for(&self.frame) {
+                if let Some(this) = self.frame_this() {
                     let object_id = this.object_id().ok_or_else(|| "this is null".to_owned())?;
                     let values = self
                         .session
@@ -971,7 +1073,44 @@ impl<'a> Env<'a> {
         Err(format!("cannot resolve name '{name}'"))
     }
 
+    fn load_frame_locals(&mut self) -> Result<(), String> {
+        if self.local_values.is_some() {
+            return Ok(());
+        }
+        let mut slot_signatures: HashMap<i32, String> = HashMap::new();
+        for (slot, signature) in self.locals.values() {
+            slot_signatures
+                .entry(*slot)
+                .or_insert_with(|| signature.clone());
+        }
+        let mut slots: Vec<(i32, String)> = slot_signatures.into_iter().collect();
+        slots.sort_by_key(|(slot, _)| *slot);
+        if slots.is_empty() {
+            self.local_values = Some(HashMap::new());
+            return Ok(());
+        }
+        self.session.ensure_frame_current(&mut self.frame);
+        let values = self
+            .session
+            .read_frame_values(&self.frame, &slots)
+            .map_err(|error| format!("cannot read the local variables: {error}"))?;
+        self.local_values = Some(values);
+        Ok(())
+    }
+
     fn read_slot(&mut self, slot: i32, signature: &str) -> Result<JValue, String> {
+        if let Some(values) = &self.local_values
+            && let Some(value) = values.get(&slot)
+        {
+            return Ok(value.clone());
+        }
+        self.load_frame_locals()?;
+        if let Some(values) = &self.local_values
+            && let Some(value) = values.get(&slot)
+        {
+            return Ok(value.clone());
+        }
+        self.session.ensure_frame_current(&mut self.frame);
         let mut builder = self.session.builder();
         builder
             .object_id(self.frame.thread_id)
@@ -986,6 +1125,11 @@ impl<'a> Env<'a> {
         let mut cursor = self.session.cursor(&reply);
         let _count = cursor.i32().map_err(|error| error.message)?;
         cursor.tagged_value().map_err(|error| error.message)
+    }
+
+    fn frame_this(&mut self) -> Option<JValue> {
+        self.session.ensure_frame_current(&mut self.frame);
+        self.session.frame_this_for(&self.frame)
     }
 
     fn class_literal(&mut self, ty: &Type) -> Result<JValue, String> {
@@ -1077,54 +1221,24 @@ impl<'a> Env<'a> {
     }
 
     fn resolve_type_name(&mut self, name: &str) -> Result<Option<TypeRef>, String> {
-        let mut candidates: Vec<String> = Vec::new();
-        if name.contains('.') {
-            candidates.push(name.to_owned());
-        } else {
-            // Nested types of the current class.
-            let class_name = self.frame.class_name.clone();
-            let mut current = class_name.as_str();
-            for _ in 0..8 {
-                if !current.is_empty() {
-                    let nested = if current.contains('.') {
-                        let (package, simple) = current.rsplit_once('.').unwrap();
-                        format!("{package}.{simple}${name}")
-                    } else {
-                        format!("{current}${name}")
-                    };
-                    candidates.push(nested);
-                }
-                match current.rsplit_once('$') {
-                    Some((outer, _)) => current = outer,
-                    None => break,
-                }
-            }
-            if let Some(imported) = self.ctx.single_imports.get(name) {
-                candidates.push(imported.clone());
-            }
-            candidates.push(format!("java.lang.{name}"));
-            if !self.ctx.package.is_empty() {
-                candidates.push(format!("{}.{name}", self.ctx.package));
-            }
-            for wildcard in &self.ctx.wildcard_imports {
-                candidates.push(format!("{wildcard}.{name}"));
-            }
-            candidates.push(name.to_owned());
-        }
-        for candidate in candidates {
-            if let Some(id) = self.session.resolve_class(&candidate) {
-                self.session.refresh_frame_id(&mut self.frame);
-                let signature = self
-                    .session
-                    .class_signature(id)
-                    .unwrap_or_else(|| format!("L{};", candidate.replace('.', "/")));
-                return Ok(Some(TypeRef {
-                    name: class_name_of_signature(&signature),
-                    descriptor: signature,
-                    id: Some(id),
-                    tag: self.session.class_tag(id),
-                }));
-            }
+        let found = super::names::resolve_type_id(
+            self.session,
+            &self.ctx,
+            self.frame.class_id,
+            &self.frame.class_name,
+            name,
+        );
+        if let Some(id) = found {
+            let signature = self
+                .session
+                .class_signature(id)
+                .unwrap_or_else(|| format!("L{};", name.replace('.', "/")));
+            return Ok(Some(TypeRef {
+                name: class_name_of_signature(&signature),
+                descriptor: signature,
+                id: Some(id),
+                tag: self.session.class_tag(id),
+            }));
         }
         Ok(None)
     }
@@ -1317,10 +1431,7 @@ impl<'a> Env<'a> {
         let name = &call.method.name;
         if let Some(info) = self.oracle_call(call.method.span()) {
             if matches!(call.receiver.as_deref(), Some(Expr::Super(_))) {
-                let receiver = self
-                    .session
-                    .frame_this_for(&self.frame)
-                    .and_then(|value| value.object_id());
+                let receiver = self.frame_this().and_then(|value| value.object_id());
                 if let Ok(Some((value, _))) =
                     self.call_chosen(&info, name, receiver, args.clone(), true)
                 {
@@ -1330,9 +1441,7 @@ impl<'a> Env<'a> {
                 let receiver = if info.is_static {
                     None
                 } else {
-                    self.session
-                        .frame_this_for(&self.frame)
-                        .and_then(|value| value.object_id())
+                    self.frame_this().and_then(|value| value.object_id())
                 };
                 if info.is_static || receiver.is_some() {
                     if let Ok(Some((value, _))) =
@@ -1431,7 +1540,7 @@ impl<'a> Env<'a> {
                 let (value, _) = self.invoke_method(type_ref, true, name, args)?;
                 return Ok(Resolved::Value(value));
             }
-            if let Some(this) = self.session.frame_this_for(&self.frame) {
+            if let Some(this) = self.frame_this() {
                 if let Some(object_id) = this.object_id() {
                     let signature = self
                         .session
@@ -1589,7 +1698,6 @@ impl<'a> Env<'a> {
         );
         self.session.eval_depth -= 1;
         self.session.suppress_events = self.session.eval_depth > 0;
-        self.session.refresh_frame_id(&mut self.frame);
         match result {
             Ok((value, exception)) => {
                 if !matches!(exception, JValue::Null | JValue::Void) {
@@ -1729,14 +1837,14 @@ impl<'a> Env<'a> {
         let mut descriptors = Vec::new();
         if !varargs {
             for (value, descriptor) in args.iter().zip(method.params.iter()) {
-                values.push(self.convert_value(value, descriptor)?);
+                values.push(self.convert_value_invocation(value, descriptor)?);
                 descriptors.push(descriptor.clone());
             }
             return Ok((values, descriptors));
         }
         let fixed = method.params.len().saturating_sub(1);
         for (value, descriptor) in args.iter().take(fixed).zip(method.params.iter()) {
-            values.push(self.convert_value(value, descriptor)?);
+            values.push(self.convert_value_invocation(value, descriptor)?);
             descriptors.push(descriptor.clone());
         }
         let array_descriptor = method
@@ -1774,7 +1882,7 @@ impl<'a> Env<'a> {
             .ok_or_else(|| "the array allocation failed".to_owned())?;
         let tag = descriptor_tag(component);
         for (index, raw) in values.iter().enumerate() {
-            let converted = self.convert_value(raw, component)?;
+            let converted = self.convert_value_invocation(raw, component)?;
             self.session
                 .array_set(array_id, index as i32, &converted, tag)?;
         }
@@ -1782,10 +1890,58 @@ impl<'a> Env<'a> {
     }
 
     fn convert_value(&mut self, value: &JValue, descriptor: &str) -> Result<JValue, String> {
+        self.convert_value_with(value, descriptor, false, true)
+    }
+
+    fn convert_value_invocation(
+        &mut self,
+        value: &JValue,
+        descriptor: &str,
+    ) -> Result<JValue, String> {
+        self.convert_value_with(value, descriptor, false, false)
+    }
+
+    fn convert_value_narrowing(
+        &mut self,
+        value: &JValue,
+        descriptor: &str,
+    ) -> Result<JValue, String> {
+        self.convert_value_with(value, descriptor, true, false)
+    }
+
+    /// JLS 5.2 assignment conversion for runtime values. With `allow_narrowing`
+    /// it also permits the implicit cast of compound assignments (JLS 15.26.2).
+    fn convert_value_with(
+        &mut self,
+        value: &JValue,
+        descriptor: &str,
+        allow_narrowing: bool,
+        allow_constant_narrowing: bool,
+    ) -> Result<JValue, String> {
         let target_primitive = matches!(descriptor, "Z" | "B" | "C" | "S" | "I" | "J" | "F" | "D");
         if target_primitive {
-            let (value, kind) = self.primitive_value(value)?;
-            return Ok(self.convert_primitive(&value, &kind, &descriptor[..1])?);
+            let (prim, kind) = self.primitive_value(value)?;
+            let target = &descriptor[..1];
+            if kind == target {
+                return Ok(prim);
+            }
+            if kind == "Z" || target == "Z" {
+                return Err(format!("cannot convert {kind} to {target}"));
+            }
+            if primitive_widens_rt(&kind, target) {
+                return self.convert_primitive(&prim, &kind, target);
+            }
+            if allow_narrowing
+                || (allow_constant_narrowing
+                    && runtime_integral_constant(&kind, &prim)
+                        .is_some_and(|value| runtime_constant_narrow_fits(value, target)))
+            {
+                return self.convert_primitive(&prim, &kind, target);
+            }
+            return Err(format!("cannot convert {kind} to {target}"));
+        }
+        if descriptor == "V" {
+            return Ok(JValue::Void);
         }
         match value {
             JValue::Null | JValue::Void => Ok(JValue::Null),
@@ -1801,13 +1957,56 @@ impl<'a> Env<'a> {
                 })
             }
             _ => {
-                let (value, kind) = self.primitive_value(value)?;
-                let wrapper = wrapper_signature(&kind);
-                let boxed = self.box_primitive(&value, &kind, Some(descriptor))?;
-                let _ = wrapper;
-                Ok(boxed)
+                let (prim, kind) = self.primitive_value(value)?;
+                if let Some(target_prim) = wrapper_primitive_kind(descriptor) {
+                    if allow_constant_narrowing
+                        && matches!(target_prim, "B" | "S" | "C")
+                        && runtime_integral_constant(&kind, &prim)
+                            .is_some_and(|value| runtime_constant_narrow_fits(value, target_prim))
+                    {
+                        let narrowed = self.convert_primitive(&prim, &kind, target_prim)?;
+                        return self.box_primitive(&narrowed, target_prim, Some(descriptor));
+                    }
+                    if target_prim != kind {
+                        return Err(format!(
+                            "{} cannot be converted to {}",
+                            class_name_of_signature(wrapper_signature(&kind)),
+                            jvm_type_to_name(descriptor)
+                        ));
+                    }
+                    return self.box_primitive(&prim, &kind, Some(descriptor));
+                }
+                self.box_primitive(&prim, &kind, Some(descriptor))
             }
         }
+    }
+
+    fn descriptor_from_type_name(&mut self, name: &str) -> Option<String> {
+        let mut rest = name.trim();
+        if rest.is_empty() || rest == "void" || rest == "unknown" {
+            return None;
+        }
+        let mut dims = 0usize;
+        while let Some(stripped) = rest.strip_suffix("[]") {
+            dims += 1;
+            rest = stripped.trim_end();
+        }
+        let base = if let Some(primitive) = primitive_descriptor(rest) {
+            primitive.to_owned()
+        } else {
+            let owner = self.session.resolve_type_owner(rest)?;
+            let signature = self.session.class_signature(owner)?;
+            if dims == 0 && signature.starts_with('[') {
+                return Some(signature);
+            }
+            signature
+        };
+        let mut out = String::new();
+        for _ in 0..dims {
+            out.push('[');
+        }
+        out.push_str(&base);
+        Some(out)
     }
 
     fn primitive_value(&mut self, value: &JValue) -> Result<(JValue, String), String> {
@@ -1963,7 +2162,6 @@ impl<'a> Env<'a> {
         );
         self.session.eval_depth -= 1;
         self.session.suppress_events = self.session.eval_depth > 0;
-        self.session.refresh_frame_id(&mut self.frame);
         match result {
             Ok((value, exception)) => {
                 if !matches!(exception, JValue::Null | JValue::Void) {
@@ -2152,7 +2350,6 @@ impl<'a> Env<'a> {
                     Vec::new(),
                     Duration::from_secs(3),
                 );
-                self.session.refresh_frame_id(&mut self.frame);
                 match called {
                     Ok(JValue::Obj { id: string_id, .. }) => {
                         if let Ok(text) = self.session.read_string(string_id) {
@@ -2496,8 +2693,7 @@ impl<'a> Env<'a> {
                             .unwrap_or(JValue::Null)
                     } else {
                         let this = self
-                            .session
-                            .frame_this_for(&self.frame)
+                            .frame_this()
                             .and_then(|value| value.object_id())
                             .ok_or_else(|| "there is no 'this' for the field".to_owned())?;
                         self.session
@@ -2509,9 +2705,7 @@ impl<'a> Env<'a> {
                     let object = if field.is_static() {
                         None
                     } else {
-                        self.session
-                            .frame_this_for(&self.frame)
-                            .and_then(|value| value.object_id())
+                        self.frame_this().and_then(|value| value.object_id())
                     };
                     let descriptor = field.signature.clone();
                     return Ok((
@@ -2654,6 +2848,7 @@ impl<'a> Env<'a> {
                 let converted = self.convert_value(value, descriptor)?;
                 let tag = descriptor_tag(descriptor);
                 let tagged = tag_for(tag, &converted);
+                self.session.ensure_frame_current(&mut self.frame);
                 let mut builder = self.session.builder();
                 builder
                     .object_id(self.frame.thread_id)
@@ -2661,9 +2856,12 @@ impl<'a> Env<'a> {
                     .u32(1)
                     .i32(*slot)
                     .value(&tagged);
-                self.session
+                let result = self
+                    .session
                     .call_string(16, 2, builder.into_vec())
-                    .map(|_| ())
+                    .map(|_| ());
+                self.local_values = None;
+                result
             }
             LValue::Field {
                 object,
@@ -2753,7 +2951,7 @@ impl<'a> Env<'a> {
                 } else {
                     self.apply_binary(&binary_op, &old, &rhs)?
                 };
-                let converted = self.convert_value(&result, &descriptor)?;
+                let converted = self.convert_value_narrowing(&result, &descriptor)?;
                 self.assign_lvalue(&lvalue, &descriptor, &converted)?;
                 converted
             }
@@ -2807,7 +3005,6 @@ impl<'a> Env<'a> {
                     );
                     self.session.eval_depth -= 1;
                     self.session.suppress_events = self.session.eval_depth > 0;
-                    self.session.refresh_frame_id(&mut self.frame);
                     let (new_object, exception) = result?;
                     if !matches!(exception, JValue::Null | JValue::Void) {
                         return Err(self
@@ -2878,7 +3075,6 @@ impl<'a> Env<'a> {
         );
         self.session.eval_depth -= 1;
         self.session.suppress_events = self.session.eval_depth > 0;
-        self.session.refresh_frame_id(&mut self.frame);
         let (new_object, exception) = result?;
         if !matches!(exception, JValue::Null | JValue::Void) {
             return Err(self
@@ -2906,28 +3102,14 @@ impl<'a> Env<'a> {
             );
         let total_dims = total_dims.max(1);
         let mut component = base.clone();
-        if array_new.initializer.is_some() {
-            // A single dimension created from the elements.
-            let array_descriptor = format!("[{component}");
-            let values = array_new
-                .initializer
-                .as_ref()
-                .map(|init| {
-                    init.elements
-                        .iter()
-                        .map(|element| self.eval_value(element))
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .transpose()?
-                .unwrap_or_default();
-            let value = self.create_array_from_values(&component, &values)?;
-            let _ = array_descriptor;
-            return Ok(Resolved::Value(value));
-        }
         for _ in 0..total_dims.saturating_sub(1) {
             component = format!("[{component}");
         }
         let descriptor = format!("[{component}");
+        if let Some(init) = &array_new.initializer {
+            let value = self.eval_array_init_expr(init, &descriptor)?;
+            return Ok(Resolved::Value(value));
+        }
         let array = self.create_multidim_array(&descriptor, &dimensions, 0)?;
         Ok(Resolved::Value(array))
     }
@@ -2968,18 +3150,23 @@ impl<'a> Env<'a> {
         &mut self,
         switch_expr: &java_lang::ast::SwitchExpr,
     ) -> Result<Resolved, String> {
+        let result_desc = self
+            .oracle_type_for_expr(switch_expr.span())
+            .and_then(|name| self.descriptor_from_type_name(&name));
         let selector = self.eval_value(&switch_expr.selector)?;
         for arm in &switch_expr.cases {
             match arm {
                 java_lang::ast::SwitchArm::Expr(case, _, expr) => {
                     if self.case_matches(case, &selector)? {
-                        return self.eval(expr);
+                        let resolved = self.eval(expr)?;
+                        return self.convert_switch_result(resolved, result_desc.as_deref());
                     }
                 }
                 java_lang::ast::SwitchArm::Block(case, _, block) => {
                     if self.case_matches(case, &selector)? {
                         let value = self.eval_block(block)?;
-                        return Ok(Resolved::Value(value));
+                        return self
+                            .convert_switch_result(Resolved::Value(value), result_desc.as_deref());
                     }
                 }
                 java_lang::ast::SwitchArm::Throw(case, _, expr) => {
@@ -2996,6 +3183,20 @@ impl<'a> Env<'a> {
             }
         }
         Err("no switch case matched".to_owned())
+    }
+
+    fn convert_switch_result(
+        &mut self,
+        resolved: Resolved,
+        descriptor: Option<&str>,
+    ) -> Result<Resolved, String> {
+        match (resolved, descriptor) {
+            (Resolved::Value(value), Some(descriptor)) if !matches!(value, JValue::Void) => {
+                let converted = self.convert_value(&value, descriptor)?;
+                Ok(Resolved::Value(converted))
+            }
+            (resolved, _) => Ok(resolved),
+        }
     }
 
     fn case_matches(
@@ -3042,6 +3243,54 @@ impl<'a> Env<'a> {
             }
             _ => Err("pattern switch cases are not supported in evaluation".to_owned()),
         }
+    }
+}
+
+fn primitive_widens_rt(from: &str, to: &str) -> bool {
+    matches!(
+        (from, to),
+        ("B", "S" | "I" | "J" | "F" | "D")
+            | ("S", "I" | "J" | "F" | "D")
+            | ("C", "I" | "J" | "F" | "D")
+            | ("I", "J" | "F" | "D")
+            | ("J", "F" | "D")
+            | ("F", "D")
+    )
+}
+
+fn wrapper_primitive_kind(descriptor: &str) -> Option<&'static str> {
+    Some(match descriptor {
+        "Ljava/lang/Boolean;" => "Z",
+        "Ljava/lang/Byte;" => "B",
+        "Ljava/lang/Character;" => "C",
+        "Ljava/lang/Short;" => "S",
+        "Ljava/lang/Integer;" => "I",
+        "Ljava/lang/Long;" => "J",
+        "Ljava/lang/Float;" => "F",
+        "Ljava/lang/Double;" => "D",
+        _ => return None,
+    })
+}
+
+fn runtime_integral_constant(kind: &str, value: &JValue) -> Option<i64> {
+    if !matches!(kind, "B" | "S" | "C" | "I") {
+        return None;
+    }
+    match value {
+        JValue::Byte(value) => Some(i64::from(*value)),
+        JValue::Short(value) => Some(i64::from(*value)),
+        JValue::Char(value) => Some(i64::from(*value)),
+        JValue::Int(value) => Some(i64::from(*value)),
+        _ => None,
+    }
+}
+
+fn runtime_constant_narrow_fits(value: i64, target: &str) -> bool {
+    match target {
+        "B" => (i64::from(i8::MIN)..=i64::from(i8::MAX)).contains(&value),
+        "S" => (i64::from(i16::MIN)..=i64::from(i16::MAX)).contains(&value),
+        "C" => (0..=i64::from(u16::MAX)).contains(&value),
+        _ => false,
     }
 }
 
@@ -3191,6 +3440,23 @@ fn dotted_path(access: &java_lang::ast::FieldAccessExpr) -> Option<String> {
     }
 }
 
+fn parse_eval_input_cached(
+    session: &mut Session,
+    text: &str,
+) -> Result<(Option<Expr>, Option<Vec<Stmt>>), String> {
+    if let Some((expr, statements)) = session.eval_parse_cache.get(text) {
+        return Ok((expr.clone(), statements.clone()));
+    }
+    let parsed = parse_eval_input(text)?;
+    if session.eval_parse_cache.len() >= 256 {
+        session.eval_parse_cache.clear();
+    }
+    session
+        .eval_parse_cache
+        .insert(text.to_owned(), (parsed.0.clone(), parsed.1.clone()));
+    Ok(parsed)
+}
+
 /// Expression wrapper: parses either one expression or a short block of statements.
 fn parse_eval_input(text: &str) -> Result<(Option<Expr>, Option<Vec<Stmt>>), String> {
     let expression_source = format!("{EXPR_PREFIX}{text}{EXPR_SUFFIX}");
@@ -3280,8 +3546,22 @@ fn format_value_depth(
             format!("{value}L").trim_end_matches('L').to_owned(),
             "long".to_owned(),
         ),
-        JValue::Float(value) => (format_float(f64::from(*value)), "float".to_owned()),
-        JValue::Double(value) => (format_float(*value), "double".to_owned()),
+        JValue::Float(value) => (
+            if session.hex_values {
+                super::format::format_java_float_hex(*value)
+            } else {
+                super::format::format_java_float(*value)
+            },
+            "float".to_owned(),
+        ),
+        JValue::Double(value) => (
+            if session.hex_values {
+                super::format::format_java_double_hex(*value)
+            } else {
+                super::format::format_java_double(*value)
+            },
+            "double".to_owned(),
+        ),
         JValue::Char(value) => (
             char::from_u32(u32::from(*value))
                 .unwrap_or('\u{FFFD}')
@@ -3352,16 +3632,6 @@ fn format_value_depth(
 
 fn short_id(id: u64) -> u64 {
     id & 0xffff_ffff
-}
-
-fn format_float(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".to_owned();
-    }
-    if value.is_infinite() {
-        return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_owned();
-    }
-    format!("{value:.6}")
 }
 
 fn unescape_java(text: &str) -> String {

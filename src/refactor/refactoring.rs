@@ -1957,18 +1957,17 @@ fn find_param_name_span(
         cut = &cut[..pos];
         name_end_rel = cut.len() + trimmed_end - trimmed.len();
     }
-    let bytes = cut.as_bytes();
-    let mut end = bytes.len();
-    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+    let mut end = cut.trim_end().len();
+    while end > 0 && cut.as_bytes()[end - 1].is_ascii_whitespace() {
         end -= 1;
     }
     let mut begin = end;
-    while begin > 0
-        && ((bytes[begin - 1] as char).is_ascii_alphanumeric()
-            || bytes[begin - 1] == b'_'
-            || bytes[begin - 1] == b'$')
-    {
-        begin -= 1;
+    for (index, ch) in cut[..end].char_indices().rev() {
+        if crate::java::is_ident_continue(ch) {
+            begin = index;
+        } else {
+            break;
+        }
     }
     if begin == end {
         return None;

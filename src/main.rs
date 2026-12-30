@@ -19,6 +19,7 @@ mod jimage;
 mod lombok;
 mod model;
 mod overrides;
+mod panic_guard;
 mod postfix;
 mod project;
 mod protocol;
@@ -65,6 +66,10 @@ fn run_server() -> i32 {
                         let _ = events_tx.send(Event::InputClosed);
                         break;
                     }
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                        eprintln!("arro-jls: ignoring malformed message: {error}");
+                        continue;
+                    }
                     Err(error) => {
                         let _ = events_tx.send(Event::Client(Err(error.to_string())));
                         break;
@@ -73,24 +78,42 @@ fn run_server() -> i32 {
             }
         });
 
-    while let Ok(event) = events.recv() {
+    loop {
+        let event = match server.next_verify_timeout() {
+            Some(timeout) => match events.recv_timeout(timeout) {
+                Ok(event) => Some(event),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            None => match events.recv() {
+                Ok(event) => Some(event),
+                Err(_) => break,
+            },
+        };
         let mut outgoing = Vec::new();
         let mut keep_running = true;
         match event {
-            Event::Client(Ok(message)) => {
+            None => {
+                server.fire_due_verifications();
+            }
+            Some(Event::Client(Ok(message))) => {
                 keep_running = server.handle(message, &mut |message| outgoing.push(message));
                 outgoing.extend(server.poll_background());
             }
-            Event::Client(Err(error)) => {
+            Some(Event::Client(Err(error))) => {
                 eprintln!("arro-jls: cannot read message: {error}");
                 return 1;
             }
-            Event::InputClosed => break,
-            Event::ScanReady => {
+            Some(Event::InputClosed) => break,
+            Some(Event::ScanReady) => {
                 outgoing.extend(server.poll_background());
             }
-            Event::Background(result) => {
+            Some(Event::Background(result)) => {
                 outgoing.extend(server.on_background_result(result));
+                outgoing.extend(server.poll_background());
+            }
+            Some(Event::Verified(result)) => {
+                outgoing.extend(server.on_verified_result(result));
                 outgoing.extend(server.poll_background());
             }
         }
@@ -109,6 +132,7 @@ fn run_server() -> i32 {
 }
 
 fn main() {
+    panic_guard::install_hook();
     // Parser and AST traversals are recursive; deeply nested expressions in
     // generated sources need more than the default thread stack.
     let worker = std::thread::Builder::new()

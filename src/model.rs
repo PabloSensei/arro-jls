@@ -734,6 +734,31 @@ impl SemanticModel {
         text: &str,
         structured: bool,
     ) -> (Option<Self>, Option<Issue>) {
+        Self::parse_with_error_analyzed_mode_previous(text, structured, None, false)
+    }
+
+    pub fn parse_with_error_analyzed_incremental(
+        text: &str,
+        previous: Option<(&SemanticModel, &str)>,
+        structured: bool,
+    ) -> (Option<Self>, Option<Issue>) {
+        Self::parse_with_error_analyzed_mode_previous(text, structured, previous, false)
+    }
+
+    pub fn parse_with_error_analyzed_incremental_broken(
+        text: &str,
+        previous: Option<(&SemanticModel, &str)>,
+        structured: bool,
+    ) -> (Option<Self>, Option<Issue>) {
+        Self::parse_with_error_analyzed_mode_previous(text, structured, previous, true)
+    }
+
+    fn parse_with_error_analyzed_mode_previous(
+        text: &str,
+        structured: bool,
+        previous_model: Option<(&SemanticModel, &str)>,
+        assume_broken: bool,
+    ) -> (Option<Self>, Option<Issue>) {
         struct Restore(bool);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -742,14 +767,31 @@ impl SemanticModel {
         }
         let previous = STRUCTURED_ANALYSIS.with(|flag| flag.replace(structured));
         let _restore = Restore(previous);
-        let (mut parsed, issue) = crate::resilient::parse_repaired_checked(text);
+        let (mut parsed, issue) = if assume_broken {
+            crate::resilient::parse_repaired_checked_broken(text)
+        } else {
+            crate::resilient::parse_repaired_checked(text)
+        };
         let Some(parsed) = parsed.as_mut() else {
             return (None, issue);
         };
         normalize_static_blocks(&mut parsed.unit, text);
         let mut model = Self::from_unit(&parsed.unit, text);
         model.remap_repaired(&parsed.map, &parsed.affected);
-        let analysis = crate::typeinfer::analyze(&parsed.unit, &model, Some(&parsed.map), text);
+        let previous_analysis = previous_model.and_then(|(previous, old_source)| {
+            previous
+                .analysis
+                .as_ref()
+                .map(|analysis| (analysis, old_source))
+        });
+        let analysis = crate::typeinfer::analyze_incremental(
+            &parsed.unit,
+            &model,
+            Some(&parsed.map),
+            text,
+            previous_analysis,
+            structured,
+        );
         model.apply_analysis(analysis);
         (Some(model), issue)
     }
@@ -1687,8 +1729,9 @@ impl SemanticModel {
         if let Some(cached) = self
             .legacy_members_cache
             .lock()
-            .ok()
-            .and_then(|cache| cache.get(type_display).cloned())
+            .unwrap_or_else(|e| e.into_inner())
+            .get(type_display)
+            .cloned()
         {
             return cached;
         }
@@ -1698,9 +1741,10 @@ impl SemanticModel {
             } else {
                 Some(crate::builtins::builtins().all_members_with_inherited_for(type_display))
             };
-        if let Ok(mut cache) = self.legacy_members_cache.lock() {
-            cache.insert(type_display.to_owned(), resolved.clone());
-        }
+        self.legacy_members_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(type_display.to_owned(), resolved.clone());
         resolved
     }
 
@@ -1736,15 +1780,17 @@ impl SemanticModel {
         if let Some(cached) = self
             .legacy_supertypes_cache
             .lock()
-            .ok()
-            .and_then(|cache| cache.get(name).cloned())
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
         {
             return cached;
         }
         let resolved = self.supertypes_for_uncached(name);
-        if let Ok(mut cache) = self.legacy_supertypes_cache.lock() {
-            cache.insert(name.to_owned(), resolved.clone());
-        }
+        self.legacy_supertypes_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_owned(), resolved.clone());
         resolved
     }
 
@@ -2467,6 +2513,60 @@ impl SemanticModel {
 
     fn record_annotation(&mut self, annotation: &java_lang::ast::Annotation) {
         self.record_path(annotation.path());
+        match annotation {
+            java_lang::ast::Annotation::Marker { .. } => {}
+            java_lang::ast::Annotation::SingleElement { value, .. } => {
+                self.record_element_value(value);
+            }
+            java_lang::ast::Annotation::Normal { pairs, .. } => {
+                for pair in pairs {
+                    self.record_element_value(&pair.value);
+                }
+            }
+        }
+    }
+
+    fn record_element_value(&mut self, value: &java_lang::ast::ElementValue) {
+        match value {
+            java_lang::ast::ElementValue::Expr(expr) => self.record_annotation_expr(expr),
+            java_lang::ast::ElementValue::Array { values, .. } => {
+                for inner in values {
+                    self.record_element_value(inner);
+                }
+            }
+            java_lang::ast::ElementValue::Annotation(annotation) => {
+                self.record_annotation(annotation)
+            }
+        }
+    }
+
+    fn record_annotation_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Ident(ident) => self.record_ident_site(ident),
+            Expr::Paren { expr, .. } => self.record_annotation_expr(expr),
+            Expr::ClassLit { type_expr, .. } => self.record_type(type_expr),
+            Expr::Unary(unary) => self.record_annotation_expr(&unary.expr),
+            Expr::Binary(binary) => {
+                self.record_annotation_expr(&binary.left);
+                self.record_annotation_expr(&binary.right);
+            }
+            Expr::Conditional(conditional) => {
+                self.record_annotation_expr(&conditional.cond);
+                self.record_annotation_expr(&conditional.then_expr);
+                self.record_annotation_expr(&conditional.else_expr);
+            }
+            Expr::Cast(cast) => {
+                self.record_type(&cast.target_type);
+                self.record_annotation_expr(&cast.expr);
+            }
+            Expr::ArrayInit(init) => {
+                for element in &init.elements {
+                    self.record_annotation_expr(element);
+                }
+            }
+            Expr::FieldAccess(access) => self.record_annotation_expr(&access.target),
+            _ => {}
+        }
     }
 
     fn record_modifiers(&mut self, modifiers: &[java_lang::ast::Modifier]) {
@@ -3897,15 +3997,17 @@ impl SemanticModel {
         if let Some(cached) = self
             .legacy_expr_cache
             .lock()
-            .ok()
-            .and_then(|cache| cache.get(&key).cloned())
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
         {
             return cached;
         }
         let result = self.infer_expr_type_uncached(expr, owner);
-        if let Ok(mut cache) = self.legacy_expr_cache.lock() {
-            cache.insert(key, result.clone());
-        }
+        self.legacy_expr_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, result.clone());
         result
     }
 

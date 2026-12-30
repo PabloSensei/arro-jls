@@ -107,6 +107,58 @@ impl Engine<'_> {
         self.report_span_severity(span, code, message, 1);
     }
 
+    /// Reports a span that is already in original-document coordinates (for
+    /// example a span stored in a `ClassInfo`/`MemberInfo`), without applying
+    /// the repair offset map a second time.
+    pub(super) fn report_span_original(&mut self, span: Span, code: &'static str, message: String) {
+        let start = span.start();
+        let end = span.end().max(start);
+        let diagnostic = crate::diagnostics::Diagnostic {
+            start,
+            end,
+            severity: 1,
+            code,
+            message,
+            from_type: None,
+            to_type: None,
+            castable: false,
+            unwrap_optional: false,
+            conversion_context: crate::diagnostics::ConversionContext::Other,
+        };
+        if self.flow_target {
+            self.flow_diagnostics.push(diagnostic);
+        } else {
+            self.analysis.diagnostics.push(diagnostic);
+        }
+    }
+
+    pub(super) fn report_span_original_warning(
+        &mut self,
+        span: Span,
+        code: &'static str,
+        message: String,
+    ) {
+        let start = span.start();
+        let end = span.end().max(start);
+        let diagnostic = crate::diagnostics::Diagnostic {
+            start,
+            end,
+            severity: 2,
+            code,
+            message,
+            from_type: None,
+            to_type: None,
+            castable: false,
+            unwrap_optional: false,
+            conversion_context: crate::diagnostics::ConversionContext::Other,
+        };
+        if self.flow_target {
+            self.flow_diagnostics.push(diagnostic);
+        } else {
+            self.analysis.diagnostics.push(diagnostic);
+        }
+    }
+
     fn report_span_warning(&mut self, span: Span, code: &'static str, message: String) {
         self.report_span_severity(span, code, message, 2);
     }
@@ -150,20 +202,23 @@ impl Engine<'_> {
             return;
         }
         let (start, end) = self.mapped(start, end);
-        self.analysis
-            .diagnostics
-            .push(crate::diagnostics::Diagnostic {
-                start,
-                end: end.max(start),
-                severity,
-                code,
-                message,
-                from_type,
-                to_type,
-                castable,
-                unwrap_optional,
-                conversion_context,
-            });
+        let diagnostic = crate::diagnostics::Diagnostic {
+            start,
+            end: end.max(start),
+            severity,
+            code,
+            message,
+            from_type,
+            to_type,
+            castable,
+            unwrap_optional,
+            conversion_context,
+        };
+        if self.flow_target {
+            self.flow_diagnostics.push(diagnostic);
+        } else {
+            self.analysis.diagnostics.push(diagnostic);
+        }
     }
 
     fn report_conversion_expr(
@@ -296,7 +351,7 @@ impl Engine<'_> {
                         .any(|name| key.ends_with(&format!(".{name}")))
                 {
                     let report_span = info.name_span.map(|(s, e)| Span::new(s, e)).unwrap_or(span);
-                    self.report_span(
+                    self.report_span_original(
                         report_span,
                         "sealed-not-permitted",
                         format!("class is not allowed to extend sealed class {sealed_key}"),
@@ -309,7 +364,7 @@ impl Engine<'_> {
                 {
                     if let Some(name_span) = info.name_span {
                         let s = Span::new(name_span.0, name_span.1);
-                        self.report_span(
+                        self.report_span_original(
                             s,
                             "sealed-subclass",
                             "sealed, non-sealed or final modifiers expected".to_owned(),
@@ -318,7 +373,6 @@ impl Engine<'_> {
                 }
             }
         }
-        self.check_flow_ast(unit);
         self.check_inheritance_cycles();
     }
 
@@ -341,7 +395,7 @@ impl Engine<'_> {
                     if let Some(info) = self.universe.doc_classes.get(&key).cloned()
                         && let Some((s, e)) = info.name_span
                     {
-                        self.report_span(
+                        self.report_span_original(
                             Span::new(s, e),
                             "cyclic-inheritance",
                             format!("cyclic inheritance involving {}", info.name),
@@ -359,7 +413,7 @@ impl Engine<'_> {
                             if let Some(info) = self.universe.doc_classes.get(&key).cloned()
                                 && let Some((s, e)) = info.name_span
                             {
-                                self.report_span(
+                                self.report_span_original(
                                     Span::new(s, e),
                                     "cyclic-inheritance",
                                     format!("cyclic inheritance involving {}", info.name),
@@ -622,7 +676,7 @@ impl Engine<'_> {
                         && member.is_abstract
                         && let Some((s, e)) = member.name_span
                     {
-                        self.report_span(
+                        self.report_span_original(
                             Span::new(s, e),
                             "abstract-in-concrete",
                             format!(
@@ -1800,20 +1854,20 @@ impl Engine<'_> {
         }
     }
 
-    fn check_flow_ast(&mut self, unit: &CompilationUnit) {
-        match &unit.kind {
-            java_lang::ast::CompilationUnitKind::Ordinary { type_decls, .. } => {
-                for decl in type_decls {
-                    self.flow_type_decl(decl);
-                }
-            }
-            java_lang::ast::CompilationUnitKind::Compact(compact) => {
-                for member in &compact.members {
-                    self.flow_class_body_decl(member);
-                }
-            }
-            _ => {}
+    pub(super) fn flow_method_decl(&mut self, method: &MethodDecl) {
+        if let Some(body) = &method.body {
+            self.flow_method(&method.name, &method.return_type, body, &method.modifiers);
         }
+    }
+
+    pub(super) fn flow_constructor_body(&mut self, body: &java_lang::ast::ConstructorBody) {
+        let ctx = FlowCtx::default();
+        self.flow_block(&body.as_block(), &ctx);
+    }
+
+    pub(super) fn flow_block_decl(&mut self, block: &Block) {
+        let ctx = FlowCtx::default();
+        self.flow_block(block, &ctx);
     }
 
     fn flow_type_decl(&mut self, decl: &TypeDecl) {
@@ -2418,21 +2472,10 @@ impl Engine<'_> {
             }
         }
         if annotation_span(&method.modifiers, "Override").is_some()
-            && !self.method_overrides(method, owner_key)
-            && self
-                .universe
-                .doc_classes
-                .get(owner_key)
-                .is_some_and(|info| {
-                    info.type_params.is_empty()
-                        && info.interfaces.is_empty()
-                        && info
-                            .superclass
-                            .and_then(ty::class_name)
-                            .is_some_and(|n| n.as_ref() == "java.lang.Object")
-                })
             && method.type_params.is_none()
-            && method.params.is_empty()
+            && !self.method_overrides(method, owner_key)
+            && self.universe.doc_classes.contains_key(owner_key)
+            && self.universe.hierarchy_complete(owner_key)
             && !matches!(
                 method.name.name.as_str(),
                 "toString" | "hashCode" | "equals" | "clone" | "finalize"
@@ -2468,26 +2511,56 @@ impl Engine<'_> {
     fn method_overrides(&mut self, method: &MethodDecl, owner_key: &str) -> bool {
         let owner_info = self.universe.doc_classes.get(owner_key).cloned();
         let mut vars: HashMap<String, TypeId> = HashMap::new();
+        let mut enclosing_chain = self.class_enclosing_chain(owner_key);
+        if !enclosing_chain.contains(&owner_key.to_owned()) {
+            enclosing_chain.insert(0, owner_key.to_owned());
+        }
+        for key in enclosing_chain.iter().rev() {
+            if let Some(info) = self.universe.doc_classes.get(key)
+                && info.key != owner_key
+            {
+                for param in &info.type_params {
+                    vars.insert(param.name.clone(), ty::var_type(param.var));
+                }
+            }
+        }
         if let Some(info) = &owner_info {
             for param in &info.type_params {
                 vars.insert(param.name.clone(), ty::var_type(param.var));
             }
         }
-        let ctx = self.parse_ctx_with(&[owner_key.to_owned()], &[]);
+        let mut parse_enclosing = self.class_enclosing_chain(owner_key);
+        if !parse_enclosing.contains(&owner_key.to_owned()) {
+            parse_enclosing.insert(0, owner_key.to_owned());
+        }
+        let ctx = self.parse_ctx_with(&parse_enclosing, &[]);
+        let (_, vars) = self.parse_type_params(&method.type_params, &ctx, &vars);
+        let normalize = |name: String| {
+            if name == "unknown" {
+                "java.lang.Object".to_owned()
+            } else {
+                name.replace("unknown", "java.lang.Object")
+            }
+        };
         let mut sig: Vec<String> = method
             .params
             .iter()
             .map(|param| match param {
                 FormalParameter::Normal { ty, .. } => {
-                    ty::erased_name(self.ast_type_ctx(ty, &ctx, &vars))
+                    normalize(ty::erased_name(self.ast_type_ctx(ty, &ctx, &vars)))
                 }
-                FormalParameter::VarArgs { ty, .. } => {
-                    ty::erased_name(ty::array(self.ast_type_ctx(ty, &ctx, &vars)))
-                }
+                FormalParameter::VarArgs { ty, .. } => normalize(ty::erased_name(ty::array(
+                    self.ast_type_ctx(ty, &ctx, &vars),
+                ))),
             })
             .collect();
         sig.sort();
-        let ancestors = self.ancestor_infos(owner_key);
+        let (ancestors, hierarchy_complete) = self.ancestor_infos(owner_key);
+        if !hierarchy_complete {
+            // Do not claim a method overrides nothing when part of the
+            // supertype hierarchy is unknown.
+            return true;
+        }
         if ancestors.is_empty() {
             let has_parent = self
                 .universe
@@ -2507,13 +2580,48 @@ impl Engine<'_> {
                 if !member.is_method() || member.name != name || member.visibility.is_private() {
                     continue;
                 }
-                let mut erased: Vec<String> = member
-                    .params
-                    .iter()
-                    .map(|&param| ty::erased_name(ty::substitute(param, &subst)))
-                    .collect();
+                let mut unresolved_var = false;
+                let mut erased: Vec<String> = Vec::new();
+                for &param in &member.params {
+                    let substituted = ty::substitute(param, &subst);
+                    if type_contains_open_var(substituted) {
+                        unresolved_var = true;
+                    }
+                    let name = ty::erased_name(substituted);
+                    if name == "unknown"
+                        || (!name.contains('.')
+                            && !name.ends_with("[]")
+                            && !matches!(
+                                name.as_str(),
+                                "byte"
+                                    | "short"
+                                    | "int"
+                                    | "long"
+                                    | "float"
+                                    | "double"
+                                    | "char"
+                                    | "boolean"
+                                    | "void"
+                            )
+                            && !self.universe.class_exists(&name))
+                    {
+                        unresolved_var = true;
+                    }
+                    let norm = if name == "unknown" {
+                        "java.lang.Object".to_owned()
+                    } else {
+                        name.replace("unknown", "java.lang.Object")
+                    };
+                    erased.push(norm);
+                }
                 erased.sort();
                 if erased == sig {
+                    return true;
+                }
+                if unresolved_var && member.params.len() == method.params.len() {
+                    // An enclosing or generic parameter type could not be
+                    // substituted (for example a qualified generic supertype);
+                    // do not claim the method overrides nothing.
                     return true;
                 }
             }
@@ -2521,11 +2629,12 @@ impl Engine<'_> {
         false
     }
 
-    fn ancestor_infos(&mut self, key: &str) -> Vec<(TypeId, ClassInfo)> {
+    fn ancestor_infos(&mut self, key: &str) -> (Vec<(TypeId, ClassInfo)>, bool) {
         let mut result = Vec::new();
         let Some(info) = self.universe.doc_classes.get(key).cloned() else {
-            return result;
+            return (result, false);
         };
+        let mut complete = true;
         let mut queue: std::collections::VecDeque<TypeId> = std::collections::VecDeque::new();
         if let Some(superclass) = info.superclass {
             queue.push_back(superclass);
@@ -2536,6 +2645,7 @@ impl Engine<'_> {
         let mut seen: HashSet<String> = HashSet::new();
         while let Some(current) = queue.pop_front() {
             let Some(class_ty) = ty::class_of(current) else {
+                complete = false;
                 continue;
             };
             let name = class_ty.name.to_string();
@@ -2543,6 +2653,7 @@ impl Engine<'_> {
                 continue;
             }
             let Some(parent) = self.universe.class_info(&name) else {
+                complete = false;
                 continue;
             };
             let subst = parent.type_vars_subst(&class_ty.args);
@@ -2554,7 +2665,7 @@ impl Engine<'_> {
             }
             result.push((current, (*parent).clone()));
         }
-        result
+        (result, complete)
     }
 
     fn functional_abstract_count(&mut self, key: &str) -> usize {
@@ -2598,7 +2709,7 @@ impl Engine<'_> {
         let Some(info) = self.universe.doc_classes.get(key).cloned() else {
             return;
         };
-        let ancestors = self.ancestor_infos(key);
+        let ancestors = self.ancestor_infos(key).0;
         for member in &info.members {
             if !member.is_method() {
                 continue;
@@ -2658,7 +2769,7 @@ impl Engine<'_> {
                 if !allowed {
                     if let Some((s, e)) = member.name_span {
                         let text = Self::type_text(th);
-                        self.report_span(
+                        self.report_span_original(
                             Span::new(s, e),
                             "override-throws",
                             format!("overridden method does not throw {text}"),
@@ -2670,7 +2781,7 @@ impl Engine<'_> {
                 continue;
             };
             if base.is_final {
-                self.report_span(
+                self.report_span_original(
                     Span::new(s, e),
                     "override-final",
                     format!(
@@ -2680,7 +2791,7 @@ impl Engine<'_> {
                 );
             }
             if base.is_static != member.is_static {
-                self.report_span(
+                self.report_span_original(
                     Span::new(s, e),
                     "override-static",
                     format!(
@@ -2692,7 +2803,7 @@ impl Engine<'_> {
                 );
             }
             if access_weaker(member.visibility, base.visibility) {
-                self.report_span(
+                self.report_span_original(
                     Span::new(s, e),
                     "override-access",
                     format!(
@@ -2718,7 +2829,7 @@ impl Engine<'_> {
                         && !matches!(ty::get(base_ret), ty::Ty::Var(_))
                         && !self.universe.is_subtype(my_ret, base_ret)))
             {
-                self.report_span(
+                self.report_span_original(
                     Span::new(s, e),
                     "override-return",
                     format!(
@@ -2740,7 +2851,10 @@ impl Engine<'_> {
         if info.is_abstract || info.kind == SymbolKind::Interface {
             return;
         }
-        let ancestors = self.ancestor_infos(key);
+        let (ancestors, hierarchy_complete) = self.ancestor_infos(key);
+        if !hierarchy_complete {
+            return;
+        }
         let mut concrete: HashSet<(String, Vec<String>)> = HashSet::new();
         let add_concrete =
             |member: &MemberInfo, subst: &Subst, set: &mut HashSet<(String, Vec<String>)>| {
@@ -2851,7 +2965,7 @@ impl Engine<'_> {
         }
         if !conflicting.is_empty() && info.kind != SymbolKind::Interface {
             conflicting.sort();
-            self.report_span(
+            self.report_span_original(
                 info.name_span
                     .map(|(s, e)| Span::new(s, e))
                     .unwrap_or_else(|| Span::new(0, 0)),
@@ -3787,12 +3901,6 @@ impl Engine<'_> {
         if method.receiver.is_none() && self.static_import_from_opaque(&method.method.name) {
             return;
         }
-        if matches!(
-            method.receiver.as_deref(),
-            Some(Expr::MethodCall(_) | Expr::NewClass(_))
-        ) {
-            return;
-        }
         if ty::is_primitive(receiver_ty) || ty::is_void(receiver_ty) {
             self.check_dereference(
                 method
@@ -3980,43 +4088,49 @@ impl Engine<'_> {
         if candidates.is_empty() {
             return;
         }
+        let lambda_arg =
+            |index: usize| matches!(args.get(index), Some(Expr::Lambda(_) | Expr::MethodRef(_)));
         if args
             .iter()
             .any(|arg| matches!(arg, Expr::Lambda(_) | Expr::MethodRef(_)))
+            && candidates
+                .iter()
+                .any(|candidate| !candidate.member.type_params.is_empty())
         {
             return;
         }
-        if arg_types
-            .iter()
-            .any(|&ty_id| ty::is_unknown(ty_id) || type_contains_any_var(ty_id))
-        {
-            self.cert_call_skip += 1;
-            return;
-        }
-        if arg_types.iter().any(|&ty_id| !self.type_is_certain(ty_id)) {
-            self.cert_call_skip += 1;
-            return;
-        }
-        if arg_types.iter().any(|&ty_id| type_contains_wildcard(ty_id)) {
-            self.cert_call_skip += 1;
-            return;
+        for (index, &ty_id) in arg_types.iter().enumerate() {
+            if lambda_arg(index) {
+                continue;
+            }
+            if ty::is_unknown(ty_id) || type_contains_any_var(ty_id) {
+                self.cert_call_skip += 1;
+                return;
+            }
+            if !self.type_is_certain(ty_id) {
+                self.cert_call_skip += 1;
+                return;
+            }
+            if type_contains_wildcard(ty_id) {
+                self.cert_call_skip += 1;
+                return;
+            }
         }
         if !is_constructor {
             let mut imprecise_covariant = false;
             for candidate in candidates {
-                if candidate
-                    .param_types()
-                    .iter()
-                    .any(|&param| type_has_wildcard_with_non_inference_var(param))
-                {
+                let params = candidate.param_types();
+                if params.iter().enumerate().any(|(index, &param)| {
+                    !lambda_arg(index) && type_has_wildcard_with_non_inference_var(param)
+                }) {
                     imprecise_covariant = true;
                     break;
                 }
                 for (index, &arg_ty) in arg_types.iter().enumerate() {
-                    if !matches!(args.get(index), Some(Expr::MethodCall(_))) {
+                    if lambda_arg(index) || !matches!(args.get(index), Some(Expr::MethodCall(_))) {
                         continue;
                     }
-                    if let Some(&param) = candidate.param_types().get(index)
+                    if let Some(&param) = params.get(index)
                         && param != arg_ty
                         && self.universe.is_subtype(param, arg_ty)
                         && !self.universe.is_subtype(arg_ty, param)
@@ -6634,6 +6748,24 @@ impl ConstructorBodyBlock for java_lang::ast::ConstructorBody {
     }
 }
 
+fn type_has_uncertain_component(ty_id: TypeId) -> bool {
+    match ty::get(ty_id) {
+        ty::Ty::Var(var) => {
+            ty::is_inference_var(var)
+                || ty::var_capture_origin(var).is_some()
+                || ty::var_data(var).from_enclosing
+        }
+        ty::Ty::Wildcard { .. } | ty::Ty::Unknown => true,
+        ty::Ty::Class(class_ty) => class_ty
+            .args
+            .iter()
+            .any(|&arg| type_has_uncertain_component(arg)),
+        ty::Ty::Array(element) => type_has_uncertain_component(element),
+        ty::Ty::Intersection(parts) => parts.iter().any(|&part| type_has_uncertain_component(part)),
+        _ => false,
+    }
+}
+
 fn type_has_open_component(ty_id: TypeId, depth: usize) -> bool {
     if depth > 24 {
         return true;
@@ -7044,6 +7176,48 @@ impl Engine<'_> {
         self.report_conversion_expr(expr, message, from, to, context);
     }
 
+    pub(super) fn report_conversion_span(
+        &mut self,
+        span: Span,
+        from: TypeId,
+        to: TypeId,
+        context: crate::diagnostics::ConversionContext,
+    ) {
+        let message = self.conversion_message(from, to);
+        self.report_with_meta(
+            span,
+            "incompatible-types",
+            message,
+            1,
+            Some(from),
+            Some(to),
+            false,
+            false,
+            context,
+        );
+    }
+
+    pub(super) fn report_lambda_conversion(
+        &mut self,
+        span: Span,
+        message: String,
+        from: TypeId,
+        to: TypeId,
+    ) {
+        let castable = self.is_castable(from, to);
+        self.report_with_meta(
+            span,
+            "lambda-return",
+            message,
+            1,
+            Some(from),
+            Some(to),
+            castable,
+            false,
+            crate::diagnostics::ConversionContext::Other,
+        );
+    }
+
     pub(super) fn check_initializer(&mut self, expr: &Expr, actual: TypeId, expected: TypeId) {
         self.check_initializer_with_name(expr, actual, expected, None);
     }
@@ -7130,6 +7304,7 @@ impl Engine<'_> {
         span: Span,
         value: Option<(&Expr, TypeId)>,
         expected: TypeId,
+        in_lambda: bool,
     ) {
         if ty::is_unknown(expected) {
             return;
@@ -7137,10 +7312,8 @@ impl Engine<'_> {
         if ty::is_void(expected) {
             if let Some((expr, _)) = value {
                 let _ = span;
-                if !self.lambda_stack.is_empty()
-                    && self.lambda_param_counts.last().copied() != Some(1)
-                {
-                    return;
+                if in_lambda && let Some(last) = self.lambda_block_failures.last_mut() {
+                    *last = true;
                 }
                 self.report_expr(
                     expr,
@@ -7151,13 +7324,21 @@ impl Engine<'_> {
             return;
         }
         match value {
-            None => self.report_span(
-                span,
-                "missing-return-value",
-                "missing return value".to_owned(),
-            ),
+            None => {
+                if in_lambda && let Some(last) = self.lambda_block_failures.last_mut() {
+                    *last = true;
+                }
+                self.report_span(
+                    span,
+                    "missing-return-value",
+                    "missing return value".to_owned(),
+                );
+            }
             Some((expr, actual)) => {
                 if ty::is_unknown(actual) {
+                    return;
+                }
+                if in_lambda && (!ty::is_proper_type(actual) || !ty::is_proper_type(expected)) {
                     return;
                 }
                 if self.is_raw_unchecked_conversion(actual, expected)
@@ -7173,12 +7354,28 @@ impl Engine<'_> {
                 if !self.is_uncertain_method_result(expr, actual, expected)
                     && !self.is_assignable_value(Some(expr), actual, expected)
                 {
-                    self.report_incompatible(
-                        expr,
-                        actual,
-                        expected,
-                        crate::diagnostics::ConversionContext::Return,
-                    );
+                    if in_lambda && let Some(last) = self.lambda_block_failures.last_mut() {
+                        *last = true;
+                    }
+                    if in_lambda {
+                        self.report_lambda_conversion(
+                            expr.span(),
+                            format!(
+                                "incompatible types: bad return type in lambda expression: {} cannot be converted to {}",
+                                Self::type_text(actual),
+                                Self::type_text(expected)
+                            ),
+                            actual,
+                            expected,
+                        );
+                    } else {
+                        self.report_incompatible(
+                            expr,
+                            actual,
+                            expected,
+                            crate::diagnostics::ConversionContext::Return,
+                        );
+                    }
                 }
             }
         }
@@ -7581,6 +7778,10 @@ impl Engine<'_> {
             && let Some(binding) = self.lookup_local(&ident.name).cloned()
         {
             let key = binding.name_span;
+            let site = self.mapped(assign.span().start(), assign.span().end());
+            if !self.local_assign_sites.entry(key).or_default().insert(site) {
+                return;
+            }
             let count = self.local_assign_counts.get(&key).copied().unwrap_or(0);
             self.local_assign_counts
                 .insert(key, count.saturating_add(1));
@@ -7615,6 +7816,10 @@ impl Engine<'_> {
             && let Some(binding) = self.lookup_local(&ident.name).cloned()
         {
             let key = binding.name_span;
+            let site = self.mapped(expr.span().start(), expr.span().end());
+            if !self.local_assign_sites.entry(key).or_default().insert(site) {
+                return;
+            }
             let count = self.local_assign_counts.get(&key).copied().unwrap_or(0);
             self.local_assign_counts
                 .insert(key, count.saturating_add(1));
@@ -7697,9 +7902,6 @@ impl Engine<'_> {
     }
 
     fn is_uncertain_method_result(&mut self, expr: &Expr, from: TypeId, to: TypeId) -> bool {
-        if matches!(expr, Expr::Conditional(_)) {
-            return true;
-        }
         if let Expr::NewClass(new_class) = expr {
             let diamond = new_class
                 .class_type
@@ -7720,6 +7922,12 @@ impl Engine<'_> {
             expr,
             Expr::Literal(_) | Expr::Ident(_) | Expr::This(_) | Expr::Super(_)
         ) {
+            return false;
+        }
+        if matches!(expr, Expr::Cast(_))
+            && !type_has_uncertain_component(from)
+            && !type_has_uncertain_component(to)
+        {
             return false;
         }
         if !(type_has_generic_shape(from) || type_has_generic_shape(to)) {
@@ -7855,7 +8063,7 @@ impl Engine<'_> {
         let calls = self.analysis.calls.clone();
         for call in calls {
             if names.contains(&call.name) {
-                self.report_span_warning(
+                self.report_span_original_warning(
                     Span::new(call.name_start, call.name_end),
                     "deprecated",
                     format!("{} is deprecated", call.name),
@@ -7865,7 +8073,7 @@ impl Engine<'_> {
         let fields = self.analysis.fields.clone();
         for field in fields {
             if names.contains(&field.name) {
-                self.report_span_warning(
+                self.report_span_original_warning(
                     Span::new(field.name_start, field.name_end),
                     "deprecated",
                     format!("{} is deprecated", field.name),
@@ -8361,7 +8569,7 @@ impl Engine<'_> {
                 continue;
             }
             let text = Self::type_text(exc);
-            self.report_span(
+            self.report_span_original(
                 Span::new(start, end.max(start)),
                 "checked-exception",
                 format!("unreported exception {text}; must be caught or declared to be thrown"),
@@ -8668,7 +8876,7 @@ impl Engine<'_> {
         conditional: &java_lang::ast::ConditionalExpr,
         then_ty: TypeId,
         else_ty: TypeId,
-        expected: Option<TypeId>,
+        _expected: Option<TypeId>,
     ) {
         if ty::is_unknown(then_ty) || ty::is_unknown(else_ty) {
             return;
@@ -8679,59 +8887,11 @@ impl Engine<'_> {
                 "conditional-type",
                 "incompatible types: bad type in conditional expression".to_owned(),
             );
-            return;
         }
-
-        let then_prim = ty::prim_of(self.unbox(then_ty));
-        let else_prim = ty::prim_of(self.unbox(else_ty));
-        match (then_prim, else_prim) {
-            (Some(a), Some(b)) => {
-                let ok = if a == Prim::Boolean || b == Prim::Boolean {
-                    a == b
-                } else {
-                    a.is_numeric() && b.is_numeric()
-                };
-                if !ok {
-                    self.report_span(
-                        conditional.span(),
-                        "conditional-type",
-                        "incompatible types: bad type in conditional expression".to_owned(),
-                    );
-                }
-            }
-            (Some(_), None) | (None, Some(_)) => {
-                if let Some(expected) = expected {
-                    if self.is_assignable_value(None, then_ty, expected)
-                        && self.is_assignable_value(None, else_ty, expected)
-                    {
-                        return;
-                    }
-                } else {
-                    return;
-                }
-                let (primitive, reference) = if then_prim.is_some() {
-                    (then_ty, else_ty)
-                } else {
-                    (else_ty, then_ty)
-                };
-                if ty::is_unknown(reference) || ty::is_null(reference) {
-                    return;
-                }
-                let ref_is_string = ty::class_name(reference)
-                    .is_some_and(|name| name.as_ref() == "java.lang.String");
-                let ok = ref_is_string
-                    && (self.is_assignable_value(None, primitive, reference)
-                        || self.is_assignable_value(None, reference, primitive));
-                if !ok {
-                    self.report_span(
-                        conditional.span(),
-                        "conditional-type",
-                        "incompatible types: bad type in conditional expression".to_owned(),
-                    );
-                }
-            }
-            _ => {}
-        }
+        // Every pair of non-void branch types is valid in a conditional
+        // expression: primitives box when the other branch is a reference or
+        // boolean, and the result is their lub. Target incompatibilities are
+        // reported on the surrounding conversion.
     }
 }
 

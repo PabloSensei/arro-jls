@@ -571,32 +571,32 @@ fn collect_type_names_from_members(members: &[&MemberType]) -> Vec<String> {
 }
 
 fn collect_uppercase_idents(text: &str, out: &mut Vec<String>) {
-    let bytes = text.as_bytes();
     let mut index = 0usize;
-    while index < bytes.len() {
-        let ch = bytes[index] as char;
-        if ch.is_ascii_alphabetic() || ch == '_' || ch == '$' {
+    while index < text.len() {
+        let ch = text[index..].chars().next().expect("char boundary");
+        if crate::java::is_ident_start(ch) {
             let start = index;
-            index += 1;
-            while index < bytes.len()
-                && ((bytes[index] as char).is_ascii_alphanumeric()
-                    || bytes[index] == b'_'
-                    || bytes[index] == b'$')
-            {
-                index += 1;
+            index += ch.len_utf8();
+            while index < text.len() {
+                let next = text[index..].chars().next().expect("char boundary");
+                if crate::java::is_ident_continue(next) {
+                    index += next.len_utf8();
+                } else {
+                    break;
+                }
             }
             let word = &text[start..index];
             if word
                 .chars()
                 .next()
-                .is_some_and(|first| first.is_ascii_uppercase())
+                .is_some_and(|first| first.is_uppercase())
                 && !is_java_keyword_type(word)
                 && !out.iter().any(|existing| existing == word)
             {
                 out.push(word.to_owned());
             }
         } else {
-            index += 1;
+            index += ch.len_utf8();
         }
     }
 }

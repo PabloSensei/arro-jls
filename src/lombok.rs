@@ -49,8 +49,8 @@ fn config_lock() -> &'static RwLock<Config> {
 pub fn config() -> Config {
     config_lock()
         .read()
-        .map(|config| config.clone())
-        .unwrap_or_default()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// Loads `lombok.config` files from the filesystem hierarchy of `root`.
@@ -83,7 +83,8 @@ pub fn configure(root: &Path) {
             apply_config_text(&mut config, &text);
         }
     }
-    if let Ok(mut guard) = config_lock().write() {
+    {
+        let mut guard = config_lock().write().unwrap_or_else(|e| e.into_inner());
         *guard = config;
     }
 }

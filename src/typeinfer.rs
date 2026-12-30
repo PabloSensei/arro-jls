@@ -14,6 +14,7 @@
 )]
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use java_lang::ast::{
     AssignTarget, Block, ClassBodyDecl, ClassDecl, CompilationUnit, ConditionalExpr,
@@ -43,8 +44,518 @@ pub struct Analysis {
     pub locals: Vec<AnalyzedLocal>,
     pub calls: Vec<CallRecord>,
     pub fields: Vec<FieldRecord>,
+    pub method_refs: Vec<MethodRefRecord>,
     pub exprs: Vec<ExprTypeRecord>,
     pub diagnostics: Vec<crate::diagnostics::Diagnostic>,
+    pub(crate) cache: Option<Box<AnalysisCache>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AnalysisCache {
+    pub decl_hash: u64,
+    pub decl_masks: Vec<(usize, usize)>,
+    pub structured: bool,
+    pub decl_diagnostics: Vec<crate::diagnostics::Diagnostic>,
+    pub annotation_types: HashMap<String, Vec<(String, TypeId, bool)>>,
+    pub annotation_targets: HashMap<String, HashSet<String>>,
+    pub repeatable_annotations: HashSet<String>,
+    pub enum_constants: HashMap<String, Vec<String>>,
+    pub units: HashMap<String, Arc<CachedUnit>>,
+    pub finish_diagnostics: Option<Vec<crate::diagnostics::Diagnostic>>,
+    pub universe: Option<Arc<Universe>>,
+    pub certain_types: HashMap<TypeId, bool>,
+    pub inference_free: HashMap<TypeId, bool>,
+    pub hierarchy_cache: HashMap<String, bool>,
+    pub constrain_cache: HashMap<(TypeId, TypeId, bool), bool>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CachedUnit {
+    pub hash: u64,
+    pub span: (usize, usize),
+    pub locals: Vec<AnalyzedLocal>,
+    pub calls: Vec<CallRecord>,
+    pub fields: Vec<FieldRecord>,
+    pub method_refs: Vec<MethodRefRecord>,
+    pub exprs: Vec<ExprTypeRecord>,
+    pub walk_diagnostics: Vec<crate::diagnostics::Diagnostic>,
+    pub flow_diagnostics: Vec<crate::diagnostics::Diagnostic>,
+    pub lambda_captures: Vec<(java_lang::Span, String, (usize, usize))>,
+    pub throw_records: Vec<(usize, usize, TypeId)>,
+    pub lambda_targets: HashMap<(usize, usize), TypeId>,
+    pub local_assign_counts: HashMap<(usize, usize), u32>,
+    pub local_assign_paths: HashMap<(usize, usize), Vec<Vec<u32>>>,
+    pub local_assign_sites: HashMap<(usize, usize), HashSet<(usize, usize)>>,
+    pub added_classes: Vec<(String, Arc<crate::typeenv::ClassInfo>)>,
+    pub counter_delta: usize,
+}
+
+#[derive(Clone, Debug)]
+struct OffsetShift {
+    identity_all: bool,
+    segments: Vec<(usize, usize, usize, usize)>,
+    old_len: usize,
+    new_len: usize,
+}
+
+fn split_line_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut lines = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'\n' {
+            lines.push((start, index + 1));
+            start = index + 1;
+        }
+    }
+    if start < text.len() {
+        lines.push((start, text.len()));
+    }
+    lines
+}
+
+fn line_diff_segments(old: &str, new: &str) -> Vec<(usize, usize, usize, usize)> {
+    if old == new {
+        return vec![(0, old.len(), 0, new.len())];
+    }
+    let a = split_line_spans(old);
+    let b = split_line_spans(new);
+    let n = a.len() as isize;
+    let m = b.len() as isize;
+    if n == 0 || m == 0 {
+        return Vec::new();
+    }
+    let max = (n + m) as usize;
+    let offset = max as isize;
+    let mut v = vec![0isize; 2 * max + 1];
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+    let mut found_d = None;
+    let limit = max.min(400);
+    'outer: for d in 0..=limit {
+        trace.push(v.clone());
+        let d_isize = d as isize;
+        let mut k = -d_isize;
+        while k <= d_isize {
+            let idx = (k + offset) as usize;
+            let mut x = if k == -d_isize || (k != d_isize && v[idx - 1] < v[idx + 1]) {
+                v[idx + 1]
+            } else {
+                v[idx - 1] + 1
+            };
+            let mut y = x - k;
+            while x < n && y < m {
+                let (as_, ae) = a[x as usize];
+                let (bs, be) = b[y as usize];
+                if old.as_bytes()[as_..ae] != new.as_bytes()[bs..be] {
+                    break;
+                }
+                x += 1;
+                y += 1;
+            }
+            v[idx] = x;
+            if x >= n && y >= m {
+                found_d = Some(d_isize);
+                break 'outer;
+            }
+            k += 2;
+        }
+    }
+    let Some(d_end) = found_d else {
+        return Vec::new();
+    };
+    let mut x = n;
+    let mut y = m;
+    let mut matched: Vec<(usize, usize)> = Vec::new();
+    let mut d = d_end;
+    while d > 0 {
+        let vprev = &trace[d as usize];
+        let k = x - y;
+        let prev_k = if k == -d
+            || (k != d && vprev[(k - 1 + offset) as usize] < vprev[(k + 1 + offset) as usize])
+        {
+            k + 1
+        } else {
+            k - 1
+        };
+        let prev_x = vprev[(prev_k + offset) as usize];
+        let prev_y = prev_x - prev_k;
+        while x > prev_x && y > prev_y {
+            x -= 1;
+            y -= 1;
+            matched.push((x as usize, y as usize));
+        }
+        x = prev_x;
+        y = prev_y;
+        d -= 1;
+    }
+    while x > 0 && y > 0 {
+        let (as_, ae) = a[(x - 1) as usize];
+        let (bs, be) = b[(y - 1) as usize];
+        if old.as_bytes()[as_..ae] != new.as_bytes()[bs..be] {
+            break;
+        }
+        x -= 1;
+        y -= 1;
+        matched.push((x as usize, y as usize));
+    }
+    matched.reverse();
+    let mut segments = Vec::new();
+    let mut index = 0usize;
+    while index < matched.len() {
+        let (old_line, new_line) = matched[index];
+        let mut end = index + 1;
+        while end < matched.len()
+            && matched[end].0 == matched[end - 1].0 + 1
+            && matched[end].1 == matched[end - 1].1 + 1
+        {
+            end += 1;
+        }
+        let old_start = a[old_line].0;
+        let old_end = a[matched[end - 1].0].1;
+        let new_start = b[new_line].0;
+        let new_end = b[matched[end - 1].1].1;
+        if old_end > old_start || new_end > new_start {
+            segments.push((old_start, old_end, new_start, new_end));
+        }
+        index = end;
+    }
+    segments
+}
+
+impl OffsetShift {
+    fn identity() -> Self {
+        Self {
+            identity_all: true,
+            segments: Vec::new(),
+            old_len: 0,
+            new_len: 0,
+        }
+    }
+    fn preserves_old_offsets(&self) -> bool {
+        self.identity_all
+            || self
+                .segments
+                .iter()
+                .all(|(old_start, _old_end, new_start, _new_end)| old_start == new_start)
+    }
+    fn between(old: &str, new: &str) -> Self {
+        if old == new {
+            return Self {
+                identity_all: false,
+                segments: vec![(0, old.len(), 0, new.len())],
+                old_len: old.len(),
+                new_len: new.len(),
+            };
+        }
+        Self {
+            identity_all: false,
+            segments: line_diff_segments(old, new),
+            old_len: old.len(),
+            new_len: new.len(),
+        }
+    }
+    fn map_opt(&self, offset: usize) -> Option<usize> {
+        if self.identity_all {
+            return Some(offset);
+        }
+        let index = self
+            .segments
+            .partition_point(|(old_start, _old_end, _new_start, _new_end)| *old_start <= offset);
+        if index == 0 {
+            return None;
+        }
+        let (old_start, old_end, new_start, _new_end) = self.segments[index - 1];
+        if offset <= old_end {
+            Some(new_start + (offset - old_start))
+        } else {
+            None
+        }
+    }
+}
+
+impl CachedUnit {
+    fn shifted(&self, shift: &OffsetShift) -> Option<CachedUnit> {
+        let map = |v: usize| shift.map_opt(v);
+        let m = |a: usize, b: usize| -> Option<(usize, usize)> {
+            let sa = map(a)?;
+            let sb = map(b)?;
+            Some((sa, sb))
+        };
+        let span = m(self.span.0, self.span.1)?;
+        let mut locals = Vec::with_capacity(self.locals.len());
+        for l in &self.locals {
+            let mut l = l.clone();
+            l.name_start = map(l.name_start)?;
+            l.name_end = map(l.name_end)?;
+            l.scope_start = map(l.scope_start)?;
+            l.scope_end = map(l.scope_end)?;
+            locals.push(l);
+        }
+        let mut calls = Vec::with_capacity(self.calls.len());
+        for c in &self.calls {
+            let mut c = c.clone();
+            c.name_start = map(c.name_start)?;
+            c.name_end = map(c.name_end)?;
+            c.paren_start = map(c.paren_start)?;
+            c.paren_end = map(c.paren_end)?;
+            if c.source_uri.is_empty() {
+                if let Some((s, e)) = c.decl_name_span {
+                    c.decl_name_span = Some((map(s)?, map(e)?));
+                }
+            }
+            calls.push(c);
+        }
+        let mut fields = Vec::with_capacity(self.fields.len());
+        for f in &self.fields {
+            let mut f = f.clone();
+            f.name_start = map(f.name_start)?;
+            f.name_end = map(f.name_end)?;
+            if f.source_uri.is_empty() {
+                if let Some((s, e)) = f.decl_name_span {
+                    f.decl_name_span = Some((map(s)?, map(e)?));
+                }
+            }
+            fields.push(f);
+        }
+        let mut method_refs = Vec::with_capacity(self.method_refs.len());
+        for r in &self.method_refs {
+            let mut r = r.clone();
+            r.start = map(r.start)?;
+            r.end = map(r.end)?;
+            method_refs.push(r);
+        }
+        let mut exprs = Vec::with_capacity(self.exprs.len());
+        for e in &self.exprs {
+            let mut e = e.clone();
+            let (s, en) = m(e.start, e.end)?;
+            e.start = s;
+            e.end = en;
+            exprs.push(e);
+        }
+        let shift_diags = |list: &[crate::diagnostics::Diagnostic]| -> Option<Vec<_>> {
+            let mut out = Vec::with_capacity(list.len());
+            for d in list {
+                let mut d = d.clone();
+                let (s, e) = m(d.start, d.end)?;
+                d.start = s;
+                d.end = e;
+                out.push(d);
+            }
+            Some(out)
+        };
+        let walk_diagnostics = shift_diags(&self.walk_diagnostics)?;
+        let flow_diagnostics = shift_diags(&self.flow_diagnostics)?;
+        let mut lambda_captures = Vec::with_capacity(self.lambda_captures.len());
+        for (span, name, binding) in &self.lambda_captures {
+            let (s, e) = m(span.start(), span.end())?;
+            let (bs, be) = m(binding.0, binding.1)?;
+            lambda_captures.push((java_lang::Span::new(s, e), name.clone(), (bs, be)));
+        }
+        let mut throw_records = Vec::with_capacity(self.throw_records.len());
+        for (s, e, ty_id) in &self.throw_records {
+            let (ss, ee) = m(*s, *e)?;
+            throw_records.push((ss, ee, *ty_id));
+        }
+        let mut lambda_targets = HashMap::with_capacity(self.lambda_targets.len());
+        for ((s, e), v) in &self.lambda_targets {
+            lambda_targets.insert(m(*s, *e)?, *v);
+        }
+        let mut local_assign_counts = HashMap::with_capacity(self.local_assign_counts.len());
+        for ((s, e), v) in &self.local_assign_counts {
+            local_assign_counts.insert(m(*s, *e)?, *v);
+        }
+        let mut local_assign_paths = HashMap::with_capacity(self.local_assign_paths.len());
+        for ((s, e), v) in &self.local_assign_paths {
+            local_assign_paths.insert(m(*s, *e)?, v.clone());
+        }
+        let mut local_assign_sites = HashMap::with_capacity(self.local_assign_sites.len());
+        for ((s, e), v) in &self.local_assign_sites {
+            let mut sites = HashSet::with_capacity(v.len());
+            for (ss, se) in v {
+                sites.insert(m(*ss, *se)?);
+            }
+            local_assign_sites.insert(m(*s, *e)?, sites);
+        }
+        Some(CachedUnit {
+            hash: self.hash,
+            span,
+            locals,
+            calls,
+            fields,
+            method_refs,
+            exprs,
+            walk_diagnostics,
+            flow_diagnostics,
+            lambda_captures,
+            throw_records,
+            lambda_targets,
+            local_assign_counts,
+            local_assign_paths,
+            local_assign_sites,
+            added_classes: self.added_classes.clone(),
+            counter_delta: self.counter_delta,
+        })
+    }
+}
+
+fn span_pair(span: java_lang::Span) -> (usize, usize) {
+    (span.start(), span.end())
+}
+
+fn method_unit_span(method: &MethodDecl) -> (usize, usize) {
+    (method.name.span().start(), method.span().end())
+}
+
+fn constructor_unit_span(constructor: &ConstructorDecl) -> (usize, usize) {
+    (
+        constructor.name.span().start(),
+        constructor.body.brace_span.1.end(),
+    )
+}
+
+fn field_unit_span(field: &FieldDecl) -> (usize, usize) {
+    (field.ty.span().start(), field.semi_span.end())
+}
+
+fn init_block_unit_span(block: &Block) -> (usize, usize) {
+    (block.brace_span.0.start(), block.brace_span.1.end())
+}
+
+fn unit_hash(source: &str, span: (usize, usize)) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    let start = span.0.min(source.len());
+    let end = span.1.min(source.len()).max(start);
+    for byte in source.as_bytes()[start..end].iter() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn declaration_hash(
+    _unit: &CompilationUnit,
+    _map: Option<&OffsetMap>,
+    source: &str,
+) -> (u64, Vec<(usize, usize)>) {
+    let tokens = crate::java::tokenize(source);
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut index = 0usize;
+    let mut paren_depth = 0i32;
+    let mut boundary = 0usize;
+    while index < tokens.len() {
+        let token = tokens[index];
+        match token.kind {
+            crate::java::TokKind::LParen => paren_depth += 1,
+            crate::java::TokKind::RParen => paren_depth = (paren_depth - 1).max(0),
+            crate::java::TokKind::Semicolon | crate::java::TokKind::RBrace => {
+                paren_depth = 0;
+                boundary = index + 1;
+            }
+            _ => {}
+        }
+        if token.kind == crate::java::TokKind::LBrace {
+            let header = &tokens[boundary..index];
+            let mut is_type_body = false;
+            let mut has_equal_or_arrow = false;
+            let mut has_rparen = false;
+            let mut all_static = !header.is_empty();
+            for token in header {
+                let text = &source[token.start.min(source.len())..token.end.min(source.len())];
+                if token.kind == crate::java::TokKind::RParen {
+                    has_rparen = true;
+                }
+                if !matches!(text, "static") {
+                    all_static = false;
+                }
+                if matches!(text, "class" | "interface" | "enum" | "record") {
+                    is_type_body = true;
+                }
+                if matches!(text, "=" | "->") {
+                    has_equal_or_arrow = true;
+                }
+            }
+            let is_body_header = has_rparen || header.is_empty() || all_static;
+            if !is_type_body && !has_equal_or_arrow && paren_depth == 0 && is_body_header {
+                let mut brace_depth = 0i32;
+                let mut close = None;
+                for (j, inner) in tokens.iter().enumerate().skip(index) {
+                    match inner.kind {
+                        crate::java::TokKind::LBrace => brace_depth += 1,
+                        crate::java::TokKind::RBrace => {
+                            brace_depth -= 1;
+                            if brace_depth == 0 {
+                                close = Some(j);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(close) = close {
+                    spans.push((token.start, tokens[close].end));
+                    boundary = close + 1;
+                    paren_depth = 0;
+                    index = close + 1;
+                    continue;
+                }
+            }
+            boundary = index + 1;
+        }
+        index += 1;
+    }
+    spans.sort_by_key(|s| s.0);
+    let hash = hash_tokens_outside(source, &tokens, &spans);
+    (hash, spans)
+}
+
+fn hash_tokens_outside(
+    source: &str,
+    tokens: &[crate::java::Token],
+    spans: &[(usize, usize)],
+) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut span_index = 0usize;
+    for token in tokens {
+        while span_index < spans.len() && spans[span_index].1 <= token.start {
+            span_index += 1;
+        }
+        if span_index < spans.len()
+            && token.start >= spans[span_index].0
+            && token.end <= spans[span_index].1
+        {
+            continue;
+        }
+        let start = token.start.min(source.len());
+        let end = token.end.min(source.len()).max(start);
+        for byte in source.as_bytes()[start..end].iter() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MethodRefKind {
+    Constructor,
+    Static,
+    Bound,
+    Unbound,
+}
+
+#[derive(Clone, Debug)]
+pub struct MethodRefRecord {
+    pub start: usize,
+    pub end: usize,
+    pub owner_key: String,
+    pub receiver_key: String,
+    pub name: String,
+    pub erased_params: Vec<TypeId>,
+    pub is_static: bool,
+    pub is_constructor: bool,
+    pub kind: MethodRefKind,
 }
 
 #[derive(Clone, Debug)]
@@ -176,10 +687,14 @@ struct Engine<'a> {
     scopes: Vec<ScopeFrame>,
     classes: Vec<ClassFrame>,
     type_var_frames: Vec<HashMap<String, TypeId>>,
-    return_targets: Vec<(TypeId, bool)>,
+    return_targets: Vec<(TypeId, bool, bool)>,
     switch_yields: Vec<Vec<TypeId>>,
     yield_targets: Vec<Option<TypeId>>,
     record: bool,
+    keep_candidate_diagnostics: bool,
+    lambda_block_failures: Vec<bool>,
+    method_ref_candidates_seen: bool,
+    method_ref_arity_seen: bool,
     counter: usize,
     budget: u32,
     in_static: bool,
@@ -191,6 +706,7 @@ struct Engine<'a> {
     lambda_captures: Vec<(java_lang::Span, String, (usize, usize))>,
     local_assign_counts: HashMap<(usize, usize), u32>,
     local_assign_paths: HashMap<(usize, usize), Vec<Vec<u32>>>,
+    local_assign_sites: HashMap<(usize, usize), HashSet<(usize, usize)>>,
     branch_path: Vec<u32>,
     branch_counter: u32,
     throw_records: Vec<(usize, usize, TypeId)>,
@@ -200,6 +716,7 @@ struct Engine<'a> {
     catch_names: Vec<String>,
     enum_constants: HashMap<String, Vec<String>>,
     lambda_targets: HashMap<(usize, usize), TypeId>,
+    last_ref_choice: Option<(ResolvedMember, RefKind)>,
     active_infer_vars: Vec<TypeVarId>,
     saw_generic_call: bool,
     certain_types: HashMap<TypeId, bool>,
@@ -208,6 +725,17 @@ struct Engine<'a> {
     constrain_cache: HashMap<(TypeId, TypeId, bool), bool>,
     constrain_stack: Vec<(TypeId, TypeId, bool)>,
     lombok: bool,
+    previous_cache: Option<&'a AnalysisCache>,
+    shift: OffsetShift,
+    new_cache: AnalysisCache,
+    declaration_diagnostics: Vec<crate::diagnostics::Diagnostic>,
+    flow_diagnostics: Vec<crate::diagnostics::Diagnostic>,
+    flow_target: bool,
+    unit_depth: usize,
+    universe_modified: bool,
+    fresh_units: usize,
+    captured_classes: Vec<(String, Arc<crate::typeenv::ClassInfo>)>,
+    trial_cache: HashMap<(usize, usize, TypeId), bool>,
     cert_assign_skip: u64,
     cert_method_skip: u64,
     cert_call_skip: u64,
@@ -221,6 +749,66 @@ pub fn analyze(
     map: Option<&OffsetMap>,
     source: &str,
 ) -> Analysis {
+    analyze_incremental(unit, model, map, source, None, false)
+}
+
+pub fn analyze_incremental<'a>(
+    unit: &'a CompilationUnit,
+    model: &'a SemanticModel,
+    map: Option<&'a OffsetMap>,
+    source: &'a str,
+    previous: Option<(&'a Analysis, &'a str)>,
+    structured: bool,
+) -> Analysis {
+    let (shift, raw_previous_cache) = match previous {
+        Some((previous_analysis, old_source)) => (
+            OffsetShift::between(old_source, source),
+            previous_analysis.cache.as_deref(),
+        ),
+        None => (OffsetShift::identity(), None),
+    };
+    let tokens = crate::java::tokenize(source);
+    let mut mapped_masks = None;
+    if let Some(cache) = raw_previous_cache
+        && cache.structured == structured
+        && !cache.decl_masks.is_empty()
+    {
+        let mut masks = Vec::with_capacity(cache.decl_masks.len());
+        let mut ok = true;
+        for (start, end) in &cache.decl_masks {
+            let Some(ms) = shift.map_opt(*start) else {
+                ok = false;
+                break;
+            };
+            let Some(me) = shift.map_opt(*end) else {
+                ok = false;
+                break;
+            };
+            masks.push((ms, me));
+        }
+        if ok {
+            masks.sort_by_key(|s| s.0);
+            let hash = hash_tokens_outside(source, &tokens, &masks);
+            if hash == cache.decl_hash {
+                mapped_masks = Some(masks);
+            }
+        }
+    }
+    let (decl_hash, decl_masks, previous_cache) = if let Some(masks) = mapped_masks {
+        (
+            raw_previous_cache.unwrap().decl_hash,
+            masks,
+            raw_previous_cache.filter(|cache| cache.structured == structured),
+        )
+    } else {
+        let (hash, masks) = declaration_hash(unit, map, source);
+        (
+            hash,
+            masks,
+            raw_previous_cache
+                .filter(|cache| cache.decl_hash == hash && cache.structured == structured),
+        )
+    };
     let mut engine = Engine {
         model,
         source,
@@ -236,6 +824,10 @@ pub fn analyze(
         switch_yields: Vec::new(),
         yield_targets: Vec::new(),
         record: true,
+        keep_candidate_diagnostics: false,
+        lambda_block_failures: Vec::new(),
+        method_ref_candidates_seen: false,
+        method_ref_arity_seen: false,
         counter: 0,
         budget: 50_000,
         in_static: false,
@@ -247,6 +839,7 @@ pub fn analyze(
         lambda_captures: Vec::new(),
         local_assign_counts: HashMap::new(),
         local_assign_paths: HashMap::new(),
+        local_assign_sites: HashMap::new(),
         branch_path: Vec::new(),
         branch_counter: 0,
         throw_records: Vec::new(),
@@ -256,6 +849,7 @@ pub fn analyze(
         catch_names: Vec::new(),
         enum_constants: HashMap::new(),
         lambda_targets: HashMap::new(),
+        last_ref_choice: None,
         active_infer_vars: Vec::new(),
         saw_generic_call: false,
         certain_types: HashMap::new(),
@@ -264,17 +858,132 @@ pub fn analyze(
         constrain_cache: HashMap::new(),
         constrain_stack: Vec::new(),
         lombok: model.has_lombok,
+        previous_cache: None,
+        shift: shift.clone(),
+        new_cache: AnalysisCache {
+            decl_hash,
+            decl_masks,
+            structured,
+            ..AnalysisCache::default()
+        },
+        declaration_diagnostics: Vec::new(),
+        flow_diagnostics: Vec::new(),
+        flow_target: false,
+        unit_depth: 0,
+        universe_modified: false,
+        fresh_units: 0,
+        captured_classes: Vec::new(),
+        trial_cache: HashMap::new(),
         cert_assign_skip: 0,
         cert_method_skip: 0,
         cert_call_skip: 0,
         cert_old_cross: 0,
         _ctx: CtxInfo { power: 0 },
     };
-    engine.register_placeholders(unit);
-    engine.fill_declarations(unit);
-    engine.check_declarations(unit);
+    let mut reuse_decl = None;
+    if let Some(cache) = previous_cache
+        && cache.universe.is_some()
+    {
+        let mut mapped = Vec::with_capacity(cache.decl_diagnostics.len());
+        let mut shift_ok = true;
+        for diagnostic in &cache.decl_diagnostics {
+            let mut d = diagnostic.clone();
+            let Some(start) = shift.clone().map_opt(d.start) else {
+                shift_ok = false;
+                break;
+            };
+            let Some(end) = shift.clone().map_opt(d.end) else {
+                shift_ok = false;
+                break;
+            };
+            d.start = start;
+            d.end = end;
+            mapped.push(d);
+        }
+        if shift_ok {
+            reuse_decl = Some((cache, mapped));
+        }
+    }
+    if let Some((cache, mapped)) = reuse_decl {
+        engine.previous_cache = Some(cache);
+        engine.annotation_types = cache.annotation_types.clone();
+        engine.annotation_targets = cache.annotation_targets.clone();
+        engine.repeatable_annotations = cache.repeatable_annotations.clone();
+        engine.enum_constants = cache.enum_constants.clone();
+        engine.certain_types = cache.certain_types.clone();
+        engine.inference_free = cache.inference_free.clone();
+        engine.hierarchy_cache = cache.hierarchy_cache.clone();
+        engine.constrain_cache = cache.constrain_cache.clone();
+        engine.new_cache.certain_types = engine.certain_types.clone();
+        engine.new_cache.inference_free = engine.inference_free.clone();
+        engine.new_cache.hierarchy_cache = engine.hierarchy_cache.clone();
+        engine.new_cache.constrain_cache = engine.constrain_cache.clone();
+        if let Some(universe) = cache.universe.as_ref() {
+            engine.universe = (**universe).clone();
+            engine.new_cache.universe = Some(Arc::clone(universe));
+        }
+        engine.declaration_diagnostics = mapped;
+        engine.new_cache.decl_diagnostics = engine.declaration_diagnostics.clone();
+        engine.new_cache.annotation_types = engine.annotation_types.clone();
+        engine.new_cache.annotation_targets = engine.annotation_targets.clone();
+        engine.new_cache.repeatable_annotations = engine.repeatable_annotations.clone();
+        engine.new_cache.enum_constants = engine.enum_constants.clone();
+        engine.new_cache.certain_types = engine.certain_types.clone();
+        engine.new_cache.inference_free = engine.inference_free.clone();
+        engine.new_cache.hierarchy_cache = engine.hierarchy_cache.clone();
+        engine.new_cache.constrain_cache = engine.constrain_cache.clone();
+    } else {
+        engine.register_placeholders(unit);
+        engine.fill_declarations(unit);
+        let fill_diagnostics = std::mem::take(&mut engine.analysis.diagnostics);
+        engine.check_declarations(unit);
+        engine.new_cache.universe = Some(Arc::new(engine.universe.clone()));
+        let mut decl_diagnostics = fill_diagnostics;
+        decl_diagnostics.extend(std::mem::take(&mut engine.analysis.diagnostics));
+        engine.declaration_diagnostics = decl_diagnostics;
+        engine.new_cache.decl_diagnostics = engine.declaration_diagnostics.clone();
+        engine.new_cache.annotation_types = engine.annotation_types.clone();
+        engine.new_cache.annotation_targets = engine.annotation_targets.clone();
+        engine.new_cache.repeatable_annotations = engine.repeatable_annotations.clone();
+        engine.new_cache.enum_constants = engine.enum_constants.clone();
+    }
     engine.walk_unit(unit);
-    engine.finish_diagnostics(unit);
+    let walk_diag_end = engine.analysis.diagnostics.len();
+    let reused_finish = if engine.fresh_units == 0 {
+        engine
+            .previous_cache
+            .and_then(|cache| cache.finish_diagnostics.as_ref())
+            .map(|old| {
+                old.iter()
+                    .filter_map(|diagnostic| {
+                        let mut d = diagnostic.clone();
+                        d.start = engine.shift.map_opt(d.start)?;
+                        d.end = engine.shift.map_opt(d.end)?;
+                        Some(d)
+                    })
+                    .collect::<Vec<_>>()
+            })
+    } else {
+        None
+    };
+    if let Some(old) = reused_finish {
+        engine.new_cache.finish_diagnostics = Some(old.clone());
+        engine.analysis.diagnostics.extend(old);
+    } else {
+        engine.finish_diagnostics(unit);
+        let finish = engine.analysis.diagnostics.split_off(walk_diag_end);
+        engine.new_cache.finish_diagnostics = Some(finish.clone());
+        engine.analysis.diagnostics.extend(finish);
+    }
+    let mut diagnostics = std::mem::take(&mut engine.declaration_diagnostics);
+    diagnostics.extend(std::mem::take(&mut engine.flow_diagnostics));
+    diagnostics.extend(engine.analysis.diagnostics);
+    engine.analysis.diagnostics = diagnostics;
+    engine.new_cache.certain_types = engine.certain_types.clone();
+    engine.new_cache.inference_free = engine.inference_free.clone();
+    engine.new_cache.hierarchy_cache = engine.hierarchy_cache.clone();
+    engine.new_cache.constrain_cache = engine.constrain_cache.clone();
+    engine.analysis.cache = Some(Box::new(std::mem::take(&mut engine.new_cache)));
     engine.analysis
 }
 
@@ -724,12 +1433,20 @@ impl Engine<'_> {
             | TypeDecl::AnnotationType(_) => true,
             TypeDecl::Empty(_) => false,
         };
-        if !nested_is_static
-            && let Some(outer) = enclosing
-            && let Some(outer_info) = self.universe.doc_classes.get(outer)
-        {
-            for param in &outer_info.type_params {
-                base_vars.insert(param.name.clone(), ty::var_type(param.var));
+        if !nested_is_static && let Some(outer) = enclosing {
+            let mut current = Some(outer.to_owned());
+            while let Some(key) = current {
+                if let Some(outer_info) = self.universe.doc_classes.get(&key) {
+                    for param in &outer_info.type_params {
+                        base_vars
+                            .entry(param.name.clone())
+                            .or_insert_with(|| ty::var_type(param.var));
+                    }
+                }
+                current = key
+                    .rsplit_once('.')
+                    .map(|(parent, _)| parent.to_owned())
+                    .filter(|parent| self.universe.doc_classes.contains_key(parent));
             }
         }
         let (name, kind, span, type_params_decl, name_span, nested_names) = match decl {
@@ -2063,6 +2780,151 @@ impl Engine<'_> {
     // ---------------------------------------------------------------------
     // Walking bodies
 
+    fn apply_cached_unit(&mut self, unit: &CachedUnit) {
+        for (key, info) in &unit.added_classes {
+            self.universe
+                .doc_classes
+                .insert(key.clone(), Arc::clone(info));
+        }
+        self.counter += unit.counter_delta;
+        self.analysis.locals.extend(unit.locals.iter().cloned());
+        self.analysis.calls.extend(unit.calls.iter().cloned());
+        self.analysis.fields.extend(unit.fields.iter().cloned());
+        self.analysis
+            .method_refs
+            .extend(unit.method_refs.iter().cloned());
+        self.analysis.exprs.extend(unit.exprs.iter().cloned());
+        self.analysis
+            .diagnostics
+            .extend(unit.walk_diagnostics.iter().cloned());
+        self.flow_diagnostics
+            .extend(unit.flow_diagnostics.iter().cloned());
+        self.lambda_captures
+            .extend(unit.lambda_captures.iter().cloned());
+        self.throw_records
+            .extend(unit.throw_records.iter().copied());
+        self.lambda_targets
+            .extend(unit.lambda_targets.iter().map(|(k, v)| (*k, *v)));
+        self.local_assign_counts
+            .extend(unit.local_assign_counts.iter().map(|(k, v)| (*k, *v)));
+        self.local_assign_paths
+            .extend(unit.local_assign_paths.iter().map(|(k, v)| (*k, v.clone())));
+        self.local_assign_sites
+            .extend(unit.local_assign_sites.iter().map(|(k, v)| (*k, v.clone())));
+    }
+
+    fn with_unit<F, W>(&mut self, key: String, span: (usize, usize), flow: F, walk: W)
+    where
+        F: FnOnce(&mut Self),
+        W: FnOnce(&mut Self),
+    {
+        if self.unit_depth > 0 {
+            self.unit_depth += 1;
+            walk(self);
+            self.unit_depth -= 1;
+            return;
+        }
+        let span = self.mapped(span.0, span.1);
+        let hash = unit_hash(self.source, span);
+        if let Some(cache) = self.previous_cache {
+            let mut found = cache.units.get(&key).cloned().filter(|old| {
+                old.hash == hash
+                    && self.shift.map_opt(old.span.0) == Some(span.0)
+                    && self.shift.map_opt(old.span.1) == Some(span.1)
+            });
+            if found.is_none() {
+                found = cache
+                    .units
+                    .values()
+                    .find(|old| {
+                        old.hash == hash
+                            && self.shift.map_opt(old.span.0) == Some(span.0)
+                            && self.shift.map_opt(old.span.1) == Some(span.1)
+                    })
+                    .cloned();
+            }
+            if let Some(old) = found {
+                let arc = if self.shift.preserves_old_offsets() {
+                    Some(Arc::clone(&old))
+                } else {
+                    old.shifted(&self.shift).map(Arc::new)
+                };
+                if let Some(arc) = arc {
+                    self.apply_cached_unit(&arc);
+                    self.new_cache.units.insert(key, arc);
+                    return;
+                }
+            }
+        }
+        self.fresh_units += 1;
+        let counter_start = self.counter;
+        let classes_start = self.captured_classes.len();
+        let locals_start = self.analysis.locals.len();
+        let calls_start = self.analysis.calls.len();
+        let fields_start = self.analysis.fields.len();
+        let method_refs_start = self.analysis.method_refs.len();
+        let exprs_start = self.analysis.exprs.len();
+        let diag_start = self.analysis.diagnostics.len();
+        let flow_start = self.flow_diagnostics.len();
+        let captures_start = self.lambda_captures.len();
+        let throws_start = self.throw_records.len();
+        let saved_counts = std::mem::take(&mut self.local_assign_counts);
+        let saved_paths = std::mem::take(&mut self.local_assign_paths);
+        let saved_sites = std::mem::take(&mut self.local_assign_sites);
+        let saved_targets = std::mem::take(&mut self.lambda_targets);
+        let saved_universe = self.universe_modified;
+        self.universe_modified = false;
+        self.flow_target = true;
+        flow(self);
+        self.flow_target = false;
+        self.unit_depth += 1;
+        walk(self);
+        self.unit_depth -= 1;
+        let new_counts = std::mem::replace(&mut self.local_assign_counts, saved_counts);
+        let new_paths = std::mem::replace(&mut self.local_assign_paths, saved_paths);
+        let new_sites = std::mem::replace(&mut self.local_assign_sites, saved_sites);
+        let new_targets = std::mem::replace(&mut self.lambda_targets, saved_targets);
+        let modified = self.universe_modified;
+        self.universe_modified = saved_universe || modified;
+        for (k, v) in &new_counts {
+            self.local_assign_counts.insert(*k, *v);
+        }
+        for (k, v) in &new_paths {
+            self.local_assign_paths.insert(*k, v.clone());
+        }
+        for (k, v) in &new_sites {
+            self.local_assign_sites.insert(*k, v.clone());
+        }
+        for (k, v) in &new_targets {
+            self.lambda_targets.insert(*k, *v);
+        }
+        let added_classes = self.captured_classes[classes_start..].to_vec();
+        let counter_delta = self.counter - counter_start;
+        let _ = modified;
+        {
+            let cached = CachedUnit {
+                hash,
+                span,
+                locals: self.analysis.locals[locals_start..].to_vec(),
+                calls: self.analysis.calls[calls_start..].to_vec(),
+                fields: self.analysis.fields[fields_start..].to_vec(),
+                method_refs: self.analysis.method_refs[method_refs_start..].to_vec(),
+                exprs: self.analysis.exprs[exprs_start..].to_vec(),
+                walk_diagnostics: self.analysis.diagnostics[diag_start..].to_vec(),
+                flow_diagnostics: self.flow_diagnostics[flow_start..].to_vec(),
+                lambda_captures: self.lambda_captures[captures_start..].to_vec(),
+                throw_records: self.throw_records[throws_start..].to_vec(),
+                lambda_targets: new_targets,
+                local_assign_counts: new_counts,
+                local_assign_paths: new_paths,
+                local_assign_sites: new_sites,
+                added_classes,
+                counter_delta,
+            };
+            self.new_cache.units.insert(key, Arc::new(cached));
+        }
+    }
+
     fn walk_unit(&mut self, unit: &CompilationUnit) {
         match &unit.kind {
             java_lang::ast::CompilationUnitKind::Ordinary { type_decls, .. } => {
@@ -2209,17 +3071,39 @@ impl Engine<'_> {
         let key = self.class_key(&interface.name.name, enclosing);
         let info = self.class_info_for(&key);
         self.push_class(&key, &interface.name.name, &info);
+        let mut ordinals: HashMap<String, usize> = HashMap::new();
         for member in &interface.body.members {
             match member {
                 InterfaceMemberDecl::Method(method) => {
-                    self.walk_method(method, &info.package_class_name(&key));
+                    let ord = *ordinals
+                        .entry(format!("method|{}", method.name.name))
+                        .and_modify(|v| *v += 1)
+                        .or_insert(1);
+                    let unit_key = format!("{key}|method|{}|{ord}", method.name.name);
+                    let owner = info.package_class_name(&key);
+                    self.with_unit(
+                        unit_key,
+                        method_unit_span(method),
+                        |e| e.flow_method_decl(method),
+                        |e| e.walk_method(method, &owner),
+                    );
                 }
                 InterfaceMemberDecl::Class(c) => self.walk_class_decl(c, Some(&key)),
                 InterfaceMemberDecl::Interface(i) => self.walk_interface_decl(i, Some(&key)),
                 InterfaceMemberDecl::Enum(e) => self.walk_enum_decl(e, Some(&key)),
                 InterfaceMemberDecl::Record(r) => self.walk_record_decl(r, Some(&key)),
                 InterfaceMemberDecl::Field(field) => {
-                    self.walk_field_initializers(field);
+                    let ord = *ordinals
+                        .entry("field".to_owned())
+                        .and_modify(|v| *v += 1)
+                        .or_insert(1);
+                    let unit_key = format!("{key}|field|{ord}");
+                    self.with_unit(
+                        unit_key,
+                        field_unit_span(field),
+                        |_| {},
+                        |e| e.walk_field_initializers(field),
+                    );
                 }
                 InterfaceMemberDecl::AnnotationInterface(a) => {
                     self.walk_annotation_decl(a, Some(&key));
@@ -2277,17 +3161,59 @@ impl Engine<'_> {
         let key = self.class_key(&r.name.name, enclosing);
         let info = self.class_info_for(&key);
         self.push_class(&key, &r.name.name, &info);
+        let mut ordinals: HashMap<String, usize> = HashMap::new();
         for member in &r.body.members {
             match member {
-                RecordBodyDecl::Field(field) => self.walk_field_initializers(field),
+                RecordBodyDecl::Field(field) => {
+                    let ord = *ordinals
+                        .entry("field".to_owned())
+                        .and_modify(|v| *v += 1)
+                        .or_insert(1);
+                    let unit_key = format!("{key}|field|{ord}");
+                    self.with_unit(
+                        unit_key,
+                        field_unit_span(field),
+                        |_| {},
+                        |e| e.walk_field_initializers(field),
+                    );
+                }
                 RecordBodyDecl::Method(method) => {
-                    self.walk_method(method, &info.package_class_name(&key))
+                    let ord = *ordinals
+                        .entry(format!("method|{}", method.name.name))
+                        .and_modify(|v| *v += 1)
+                        .or_insert(1);
+                    let unit_key = format!("{key}|method|{}|{ord}", method.name.name);
+                    let owner = info.package_class_name(&key);
+                    self.with_unit(
+                        unit_key,
+                        method_unit_span(method),
+                        |e| e.flow_method_decl(method),
+                        |e| e.walk_method(method, &owner),
+                    );
                 }
                 RecordBodyDecl::Constructor(constructor) => {
-                    self.walk_constructor(constructor, &key, &info, None)
+                    let ord = *ordinals
+                        .entry("ctor".to_owned())
+                        .and_modify(|v| *v += 1)
+                        .or_insert(1);
+                    let unit_key = format!("{key}|ctor|{ord}");
+                    let info_ref = info.clone();
+                    self.with_unit(
+                        unit_key,
+                        (
+                            constructor.name.span().start(),
+                            constructor.body.brace_span.1.end(),
+                        ),
+                        |e| e.flow_constructor_body(&constructor.body),
+                        |e| e.walk_constructor(constructor, &key, &info_ref, None),
+                    );
                 }
                 RecordBodyDecl::CompactConstructor(constructor) => {
-                    self.walk_modifiers(&constructor.modifiers);
+                    let ord = *ordinals
+                        .entry("compact-ctor".to_owned())
+                        .and_modify(|v| *v += 1)
+                        .or_insert(1);
+                    let unit_key = format!("{key}|compact-ctor|{ord}");
                     let components: Vec<(IdentLike, TypeId)> = info
                         .members
                         .iter()
@@ -2299,19 +3225,69 @@ impl Engine<'_> {
                             )
                         })
                         .collect();
-                    self.walk_constructor_body(
-                        &constructor.body,
-                        &key,
-                        &info,
-                        components
-                            .into_iter()
-                            .map(|(n, t)| (n.name, n.span, t))
-                            .collect(),
-                        constructor.name.span(),
+                    let info_ref = info.clone();
+                    self.with_unit(
+                        unit_key,
+                        (
+                            constructor.name.span().start(),
+                            constructor.body.brace_span.1.end(),
+                        ),
+                        |e| e.flow_constructor_body(&constructor.body),
+                        |e| {
+                            e.walk_modifiers(&constructor.modifiers);
+                            e.walk_constructor_body(
+                                &constructor.body,
+                                &key,
+                                &info_ref,
+                                components
+                                    .into_iter()
+                                    .map(|(n, t)| (n.name, n.span, t))
+                                    .collect(),
+                                constructor.name.span(),
+                            );
+                        },
                     );
                 }
-                RecordBodyDecl::InstanceInit(init) => self.walk_block(&init.block),
-                RecordBodyDecl::StaticInit(init) => self.walk_block(&init.block),
+                RecordBodyDecl::InstanceInit(init) => {
+                    let ord = *ordinals
+                        .entry("instance-init".to_owned())
+                        .and_modify(|v| *v += 1)
+                        .or_insert(1);
+                    let unit_key = format!("{key}|instance-init|{ord}");
+                    self.with_unit(
+                        unit_key,
+                        init_block_unit_span(&init.block),
+                        |e| e.flow_block_decl(&init.block),
+                        |e| {
+                            let saved = e.in_static;
+                            let saved_final = e.final_context_owner.replace(key.to_owned());
+                            e.in_static = false;
+                            e.walk_block(&init.block);
+                            e.in_static = saved;
+                            e.final_context_owner = saved_final;
+                        },
+                    );
+                }
+                RecordBodyDecl::StaticInit(init) => {
+                    let ord = *ordinals
+                        .entry("static-init".to_owned())
+                        .and_modify(|v| *v += 1)
+                        .or_insert(1);
+                    let unit_key = format!("{key}|static-init|{ord}");
+                    self.with_unit(
+                        unit_key,
+                        init_block_unit_span(&init.block),
+                        |e| e.flow_block_decl(&init.block),
+                        |e| {
+                            let saved = e.in_static;
+                            let saved_final = e.final_context_owner.replace(key.to_owned());
+                            e.in_static = true;
+                            e.walk_block(&init.block);
+                            e.in_static = saved;
+                            e.final_context_owner = saved_final;
+                        },
+                    );
+                }
                 RecordBodyDecl::Class(c) => self.walk_class_decl(c, Some(&key)),
                 RecordBodyDecl::Interface(i) => self.walk_interface_decl(i, Some(&key)),
                 RecordBodyDecl::Enum(e) => self.walk_enum_decl(e, Some(&key)),
@@ -2374,35 +3350,93 @@ impl Engine<'_> {
             .map(|i| i.name.clone())
             .unwrap_or_else(|| key.rsplit('.').next().unwrap_or(key).to_owned());
         let mut class_info: Option<ClassInfo> = info.cloned();
+        let mut ordinals: HashMap<String, usize> = HashMap::new();
         for member in decls {
             match member {
-                ClassBodyDecl::Field(field) => self.walk_field_initializers(field),
+                ClassBodyDecl::Field(field) => {
+                    let ord = *ordinals
+                        .entry("field".to_owned())
+                        .and_modify(|v| *v += 1)
+                        .or_insert(1);
+                    let unit_key = format!("{key}|field|{ord}");
+                    self.with_unit(
+                        unit_key,
+                        field_unit_span(field),
+                        |_| {},
+                        |e| e.walk_field_initializers(field),
+                    );
+                }
                 ClassBodyDecl::Method(method) => {
-                    self.walk_method(method, &owner_name);
+                    let ord = *ordinals
+                        .entry(format!("method|{}", method.name.name))
+                        .and_modify(|v| *v += 1)
+                        .or_insert(1);
+                    let unit_key = format!("{key}|method|{}|{ord}", method.name.name);
+                    let owner = owner_name.clone();
+                    self.with_unit(
+                        unit_key,
+                        method_unit_span(method),
+                        |e| e.flow_method_decl(method),
+                        |e| e.walk_method(method, &owner),
+                    );
                 }
                 ClassBodyDecl::Constructor(constructor) => {
+                    let ord = *ordinals
+                        .entry("ctor".to_owned())
+                        .and_modify(|v| *v += 1)
+                        .or_insert(1);
+                    let unit_key = format!("{key}|ctor|{ord}");
                     if class_info.is_none() {
                         class_info = Some(self.class_info_for(key));
                     }
                     if let Some(info) = class_info.clone() {
-                        self.walk_constructor(constructor, key, &info, None);
+                        self.with_unit(
+                            unit_key,
+                            constructor_unit_span(constructor),
+                            |e| e.flow_constructor_body(&constructor.body),
+                            |e| e.walk_constructor(constructor, key, &info, None),
+                        );
                     }
                 }
                 ClassBodyDecl::StaticInit(init) => {
-                    let saved = self.in_static;
-                    let saved_final = self.final_context_owner.replace(key.to_owned());
-                    self.in_static = true;
-                    self.walk_block(&init.block);
-                    self.in_static = saved;
-                    self.final_context_owner = saved_final;
+                    let ord = *ordinals
+                        .entry("static-init".to_owned())
+                        .and_modify(|v| *v += 1)
+                        .or_insert(1);
+                    let unit_key = format!("{key}|static-init|{ord}");
+                    self.with_unit(
+                        unit_key,
+                        init_block_unit_span(&init.block),
+                        |e| e.flow_block_decl(&init.block),
+                        |e| {
+                            let saved = e.in_static;
+                            let saved_final = e.final_context_owner.replace(key.to_owned());
+                            e.in_static = true;
+                            e.walk_block(&init.block);
+                            e.in_static = saved;
+                            e.final_context_owner = saved_final;
+                        },
+                    );
                 }
                 ClassBodyDecl::InstanceInit(init) => {
-                    let saved = self.in_static;
-                    let saved_final = self.final_context_owner.replace(key.to_owned());
-                    self.in_static = false;
-                    self.walk_block(&init.block);
-                    self.in_static = saved;
-                    self.final_context_owner = saved_final;
+                    let ord = *ordinals
+                        .entry("instance-init".to_owned())
+                        .and_modify(|v| *v += 1)
+                        .or_insert(1);
+                    let unit_key = format!("{key}|instance-init|{ord}");
+                    self.with_unit(
+                        unit_key,
+                        init_block_unit_span(&init.block),
+                        |e| e.flow_block_decl(&init.block),
+                        |e| {
+                            let saved = e.in_static;
+                            let saved_final = e.final_context_owner.replace(key.to_owned());
+                            e.in_static = false;
+                            e.walk_block(&init.block);
+                            e.in_static = saved;
+                            e.final_context_owner = saved_final;
+                        },
+                    );
                 }
                 ClassBodyDecl::Class(c) => self.walk_class_decl(c, Some(key)),
                 ClassBodyDecl::Interface(i) => self.walk_interface_decl(i, Some(key)),
@@ -2492,7 +3526,7 @@ impl Engine<'_> {
         if let Some(body) = &method.body {
             let saved_static = self.in_static;
             self.in_static = ElementModifiers::has_static(&method.modifiers);
-            self.return_targets.push((return_type, false));
+            self.return_targets.push((return_type, false, false));
             self.walk_block_inner(body);
             self.return_targets.pop();
             self.in_static = saved_static;
@@ -2534,7 +3568,7 @@ impl Engine<'_> {
         let saved_static = self.in_static;
         let saved_final_context = self.final_context_owner.replace(owner_key.to_owned());
         self.in_static = false;
-        self.return_targets.push((ty::void_type(), false));
+        self.return_targets.push((ty::void_type(), false, false));
         if let Some(call) = &body.explicit_constructor_call {
             let self_ty = self.current_self_ty();
             self.handle_explicit_constructor(call, owner_key, info, self_ty);
@@ -2589,7 +3623,7 @@ impl Engine<'_> {
             let (s, en) = self.mapped(span.0, span.1);
             self.declare_named_local(&name, ty, s, en, body_end, &owner);
         }
-        self.return_targets.push((ty::void_type(), false));
+        self.return_targets.push((ty::void_type(), false, false));
         let saved_static = self.in_static;
         let saved_final_context = self.final_context_owner.replace(owner_key.to_owned());
         self.in_static = false;
@@ -2668,6 +3702,10 @@ impl Engine<'_> {
                 .or_insert(1);
             self.local_assign_paths
                 .insert((s, e), vec![self.branch_path.clone()]);
+            self.local_assign_sites
+                .entry((s, e))
+                .or_default()
+                .insert((s, e));
         } else {
             self.local_assign_counts.entry((s, e)).or_insert(0);
         }
@@ -2752,6 +3790,10 @@ impl Engine<'_> {
         self.local_assign_paths
             .entry((s, e))
             .or_insert_with(|| vec![self.branch_path.clone()]);
+        self.local_assign_sites
+            .entry((s, e))
+            .or_default()
+            .insert((s, e));
         let binding = Binding {
             ty: ty_id,
             name_span: (s, e),
@@ -2805,6 +3847,13 @@ impl Engine<'_> {
             Stmt::Labeled(labeled) => self.walk_stmt(&labeled.stmt),
             Stmt::Expr(expr_stmt) => {
                 self.infer_expr(&expr_stmt.expr, None);
+                if !is_statement_expression(&expr_stmt.expr) {
+                    self.report_span(
+                        expr_stmt.expr.span(),
+                        "not-a-statement",
+                        "not a statement".to_owned(),
+                    );
+                }
             }
             Stmt::LocalVarDecl(decl) => self.walk_local_decl(decl, false),
             Stmt::If(if_stmt) => {
@@ -2979,6 +4028,26 @@ impl Engine<'_> {
                 let iterable_ty = self.infer_expr(&enhanced.iterable, None);
                 self.push_scope(end);
                 let element_ty = self.iterable_element_type(iterable_ty);
+                if let LocalVarType::Type(ast) = &enhanced.var_decl.ty
+                    && !ty::is_unknown(element_ty)
+                    && !ty::is_unknown(iterable_ty)
+                    && self.type_is_certain(element_ty)
+                    && !type_contains_open_var(element_ty)
+                {
+                    let declared = self.ast_type(ast);
+                    if !ty::is_unknown(declared)
+                        && self.type_is_certain(declared)
+                        && !type_contains_open_var(declared)
+                        && !self.is_assignable_value(None, element_ty, declared)
+                    {
+                        self.report_conversion_span(
+                            ast.span(),
+                            element_ty,
+                            declared,
+                            crate::diagnostics::ConversionContext::Initializer,
+                        );
+                    }
+                }
                 for declarator in &enhanced.var_decl.declarators {
                     if let Some(name) = &declarator.name {
                         let ty_id = match &enhanced.var_decl.ty {
@@ -3013,16 +4082,21 @@ impl Engine<'_> {
                     );
                 }
                 if let Some(value) = &return_stmt.value {
-                    let expected = target.map(|(t, _)| t);
+                    let expected = target.map(|(t, _, _)| t);
                     let actual = self.infer_expr_with_expected(value, expected);
-                    if let Some((expected, constrain)) = target {
+                    if let Some((expected, constrain, in_lambda)) = target {
                         if constrain && !ty::is_void(expected) {
                             self.constrain(actual, expected, false, 0);
                         }
-                        self.check_return(return_stmt.return_span, Some((value, actual)), expected);
+                        self.check_return(
+                            return_stmt.return_span,
+                            Some((value, actual)),
+                            expected,
+                            in_lambda,
+                        );
                     }
-                } else if let Some((expected, _)) = target {
-                    self.check_return(return_stmt.return_span, None, expected);
+                } else if let Some((expected, _, in_lambda)) = target {
+                    self.check_return(return_stmt.return_span, None, expected, in_lambda);
                 }
             }
             Stmt::Throw(throw_stmt) => {
@@ -3071,11 +4145,19 @@ impl Engine<'_> {
     fn walk_try(&mut self, try_stmt: &TryStmt) {
         match try_stmt {
             TryStmt::Basic {
+                try_span,
                 block,
                 catches,
                 finally_block,
                 ..
             } => {
+                if catches.is_empty() && finally_block.is_none() {
+                    self.report_span(
+                        *try_span,
+                        "try-without-catch",
+                        "'try' without 'catch', 'finally' or resource declarations".to_owned(),
+                    );
+                }
                 self.walk_block(block);
                 for catch in catches {
                     self.walk_catch(catch);
@@ -3370,6 +4452,7 @@ impl Engine<'_> {
         self.universe
             .doc_classes
             .insert(key.to_owned(), std::sync::Arc::new(placeholder));
+        self.universe_modified = true;
         // Fill its declaration using an enclosing context that includes the
         // local class itself and its outer classes.
         let enclosing_chain: Vec<String> = self
@@ -3637,9 +4720,12 @@ impl Engine<'_> {
             is_non_sealed: false,
             permits: Vec::new(),
         };
+        let info = std::sync::Arc::new(info);
         self.universe
             .doc_classes
-            .insert(key.to_owned(), std::sync::Arc::new(info));
+            .insert(key.to_owned(), Arc::clone(&info));
+        self.captured_classes.push((key.to_owned(), info));
+        self.universe_modified = true;
     }
 
     fn add_anonymous_class(
@@ -3676,9 +4762,12 @@ impl Engine<'_> {
             permits: Vec::new(),
         };
         let _ = ctx;
+        let info = std::sync::Arc::new(info);
         self.universe
             .doc_classes
-            .insert(key.to_owned(), std::sync::Arc::new(info));
+            .insert(key.to_owned(), Arc::clone(&info));
+        self.captured_classes.push((key.to_owned(), info));
+        self.universe_modified = true;
     }
 
     // ---------------------------------------------------------------------
@@ -4670,11 +5759,12 @@ impl Engine<'_> {
         self.check_switch_expr_exhaustive(switch, selector_ty, &switch_state);
         if let Some(expected) = expected
             && !ty::is_void(expected)
+            && ty::is_proper_type(expected)
         {
             let mut bad: Option<TypeId> = None;
             let mut all_ok = !results.is_empty();
             for &result in &results {
-                if ty::is_unknown(result) {
+                if ty::is_unknown(result) || !ty::is_proper_type(result) {
                     continue;
                 }
                 let boxed_to_reference = ty::is_primitive(result) && !ty::is_primitive(expected);
@@ -5047,6 +6137,13 @@ impl Engine<'_> {
             let mut arg_types = Vec::new();
             for arg in &call.args {
                 arg_types.push(self.infer_expr(arg, None));
+            }
+            if self.record {
+                self.diagnose_lambda_shape_failure(
+                    &candidates,
+                    &call.args,
+                    explicit_args.as_deref(),
+                );
             }
             if self.type_is_certain(receiver_ty) {
                 self.check_call_applicability(
@@ -5925,6 +7022,12 @@ impl Engine<'_> {
         self.analysis.exprs.truncate(marks.exprs);
         self.analysis.diagnostics.truncate(marks.diagnostics);
     }
+    fn truncate_marks_keep_diagnostics(&mut self, marks: Marks) {
+        self.analysis.locals.truncate(marks.locals);
+        self.analysis.calls.truncate(marks.calls);
+        self.analysis.fields.truncate(marks.fields);
+        self.analysis.exprs.truncate(marks.exprs);
+    }
     fn snapshot_bounds(&self) -> Vec<(TypeVarId, Vec<TypeId>, Vec<TypeId>)> {
         if self.active_infer_vars.is_empty() {
             return Vec::new();
@@ -6124,6 +7227,7 @@ impl Engine<'_> {
                     return Some(call);
                 }
             }
+            self.diagnose_failed_candidate(candidate, args, explicit, expected);
             return None;
         }
         let cached_args = if arity_candidates > 1 {
@@ -6406,11 +7510,125 @@ impl Engine<'_> {
         );
         if result.is_none() || !record {
             self.restore_bounds(&snapshot);
-            self.truncate_marks(marks);
+            if record && self.keep_candidate_diagnostics && result.is_none() {
+                self.truncate_marks_keep_diagnostics(marks);
+            } else {
+                self.truncate_marks(marks);
+            }
         }
         self.active_infer_vars.truncate(active_start);
         self.record = saved_record;
         result
+    }
+
+    fn diagnose_lambda_shape_failure(
+        &mut self,
+        candidates: &[ResolvedMember],
+        args: &[Expr],
+        explicit: Option<&[TypeId]>,
+    ) {
+        if !args.iter().any(|arg| matches!(arg, Expr::Lambda(_))) {
+            return;
+        }
+        let mut arity_candidates: Vec<&ResolvedMember> = Vec::new();
+        for candidate in candidates {
+            if !self.member_accessible(candidate) {
+                continue;
+            }
+            if let Some(values) = explicit
+                && values.len() != candidate.member.type_params.len()
+            {
+                continue;
+            }
+            let varargs = candidate.member.is_varargs
+                && args.len() >= candidate.member.params.len().saturating_sub(1);
+            if self.arity_matches(candidate, args.len(), varargs) {
+                arity_candidates.push(candidate);
+            }
+        }
+        if arity_candidates.is_empty() {
+            return;
+        }
+        let mut all_reject = true;
+        for candidate in &arity_candidates {
+            let params = candidate.param_types();
+            let varargs = candidate.member.is_varargs
+                && args.len() >= candidate.member.params.len().saturating_sub(1);
+            let mut candidate_rejects = false;
+            let mut known = true;
+            for (index, arg) in args.iter().enumerate() {
+                let Expr::Lambda(lambda) = arg else {
+                    continue;
+                };
+                let formal = if varargs && index >= params.len().saturating_sub(1) {
+                    params
+                        .get(params.len().saturating_sub(1))
+                        .and_then(|&p| ty::array_element(p))
+                        .unwrap_or_else(ty::unknown)
+                } else {
+                    params.get(index).copied().unwrap_or_else(ty::unknown)
+                };
+                if ty::is_unknown(formal) {
+                    continue;
+                }
+                let resolved = self.shallow_resolve(formal, 0);
+                if self.functional_info(resolved).is_none() {
+                    let known_class = ty::class_of(resolved).is_some_and(|class_ty| {
+                        self.universe.class_info(&class_ty.name).is_some()
+                            && self.universe.hierarchy_complete(&class_ty.name)
+                    });
+                    if known_class {
+                        candidate_rejects = true;
+                        continue;
+                    }
+                    known = false;
+                    break;
+                }
+                let marks = self.marks();
+                let saved_record = self.record;
+                self.record = false;
+                let fits = self.lambda_fits_target(lambda, resolved);
+                self.record = saved_record;
+                self.truncate_marks(marks);
+                if !fits {
+                    candidate_rejects = true;
+                }
+            }
+            if !known || !candidate_rejects {
+                all_reject = false;
+                break;
+            }
+        }
+        if all_reject {
+            let candidate = arity_candidates[0];
+            self.diagnose_failed_candidate(candidate, args, explicit, None);
+        }
+    }
+
+    fn diagnose_failed_candidate(
+        &mut self,
+        candidate: &ResolvedMember,
+        args: &[Expr],
+        explicit: Option<&[TypeId]>,
+        expected: Option<TypeId>,
+    ) {
+        if !self.record {
+            return;
+        }
+        if !args
+            .iter()
+            .any(|arg| matches!(arg, Expr::Lambda(_) | Expr::MethodRef(_)))
+        {
+            return;
+        }
+        let varargs = candidate.member.is_varargs
+            && args.len() >= candidate.member.params.len().saturating_sub(1);
+        let saved_keep = self.keep_candidate_diagnostics;
+        self.keep_candidate_diagnostics = true;
+        let _ = self.try_candidate(
+            candidate, args, None, explicit, expected, varargs, true, true,
+        );
+        self.keep_candidate_diagnostics = saved_keep;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6506,12 +7724,14 @@ impl Engine<'_> {
                             if !self.adapt_lambda(lambda, formal) {
                                 return None;
                             }
+                            self.record_expr(lambda.span, formal, false);
                             formal
                         }
                         Expr::MethodRef(method_ref) => {
                             if !self.adapt_method_ref(method_ref, formal) {
                                 return None;
                             }
+                            self.record_expr(method_ref.span(), formal, false);
                             formal
                         }
                         _ => {
@@ -6531,6 +7751,60 @@ impl Engine<'_> {
         } else {
             self.resolve_own_vars(&own_vars)
         };
+        // JLS 18: after inference, lambda bodies and method references are
+        // checked against the inferred function types. A body that was
+        // compatible only through an inference variable must be rejected (or
+        // reported when this candidate is selected) once the variable resolves.
+        if !own_vars.is_empty()
+            && args
+                .iter()
+                .any(|arg| matches!(arg, Expr::Lambda(_) | Expr::MethodRef(_)))
+        {
+            let resolved_params: Vec<TypeId> = params
+                .iter()
+                .map(|&param| ty::substitute(param, &own_subst))
+                .collect();
+            let check_marks = self.marks();
+            let mut compatible = true;
+            for (index, arg) in args.iter().enumerate() {
+                let formal = if varargs {
+                    let fixed = resolved_params.len().saturating_sub(1);
+                    if index < fixed {
+                        resolved_params[index]
+                    } else {
+                        resolved_params
+                            .get(fixed)
+                            .and_then(|&p| ty::array_element(p))
+                            .unwrap_or_else(ty::unknown)
+                    }
+                } else {
+                    resolved_params
+                        .get(index)
+                        .copied()
+                        .unwrap_or_else(ty::unknown)
+                };
+                if ty::has_inference_var(formal) || ty::is_unknown(formal) {
+                    continue;
+                }
+                match arg {
+                    Expr::Lambda(lambda) => {
+                        if !self.adapt_lambda(lambda, formal) {
+                            compatible = false;
+                        }
+                    }
+                    Expr::MethodRef(method_ref) if !self.adapt_method_ref(method_ref, formal) => {
+                        compatible = false;
+                    }
+                    _ => {}
+                }
+            }
+            if record {
+                self.truncate_marks_keep_diagnostics(check_marks);
+            }
+            if !compatible {
+                return None;
+            }
+        }
         if !record {
             let needs_lambda_params = args
                 .iter()
@@ -7199,6 +8473,25 @@ enum RefKind {
     Unbound,
 }
 
+fn method_ref_arity_possible(
+    candidate: &ResolvedMember,
+    sam_param_count: usize,
+    kind: RefKind,
+) -> bool {
+    let params = candidate.member.params.len();
+    if candidate.member.is_varargs {
+        match kind {
+            RefKind::Unbound => sam_param_count >= params,
+            _ => sam_param_count >= params.saturating_sub(1),
+        }
+    } else {
+        match kind {
+            RefKind::Unbound => sam_param_count == params + 1,
+            _ => sam_param_count == params,
+        }
+    }
+}
+
 impl Engine<'_> {
     fn all_methods_of(&mut self, receiver: TypeId) -> Vec<ResolvedMember> {
         let mut out = Vec::new();
@@ -7406,6 +8699,21 @@ impl Engine<'_> {
     }
 
     fn adapt_lambda(&mut self, lambda: &LambdaExpr, target: TypeId) -> bool {
+        let resolved = self.shallow_resolve(target, 0);
+        let cacheable =
+            !self.record && self.active_infer_vars.is_empty() && !ty::has_inference_var(resolved);
+        let cache_key = (lambda.span.start(), lambda.span.end(), resolved);
+        if cacheable && let Some(&result) = self.trial_cache.get(&cache_key) {
+            return result;
+        }
+        let result = self.adapt_lambda_inner(lambda, target);
+        if cacheable {
+            self.trial_cache.insert(cache_key, result);
+        }
+        result
+    }
+
+    fn adapt_lambda_inner(&mut self, lambda: &LambdaExpr, target: TypeId) -> bool {
         let target_resolved = self.shallow_resolve(target, 0);
         self.lambda_targets
             .insert((lambda.span.start(), lambda.span.end()), target_resolved);
@@ -7488,8 +8796,20 @@ impl Engine<'_> {
                     };
                     if explicit
                         && let Some(&sam_param) = raw_sam_params.get(index)
-                        && (!self.constrain(param_ty, sam_param, false, 0)
-                            || !self.constrain(sam_param, param_ty, false, 0))
+                        && {
+                            let compatible = if ty::has_inference_var(param_ty)
+                                || ty::has_inference_var(sam_param)
+                            {
+                                self.constrain(param_ty, sam_param, false, 0)
+                                    && self.constrain(sam_param, param_ty, false, 0)
+                            } else if type_contains_open_var(sam_param) || ty::is_unknown(sam_param)
+                            {
+                                true
+                            } else {
+                                self.is_assignable_value(None, sam_param, param_ty)
+                            };
+                            !compatible
+                        }
                     {
                         if self.record {
                             self.report_span(
@@ -7547,6 +8867,7 @@ impl Engine<'_> {
         let expect_void = ty::is_void(return_target);
         self.lambda_stack.push(lambda.span);
         self.lambda_param_counts.push(param_count);
+        let mut compatible = true;
         match &lambda.body {
             LambdaBody::Expr(body) => {
                 let expected = if expect_void {
@@ -7556,48 +8877,72 @@ impl Engine<'_> {
                 };
                 let actual = self.infer_expr_with_expected(body, expected);
                 if expect_void {
-                    if self.record && !ty::is_unknown(actual) && !is_statement_expression(body) {
-                        self.report_span(
-                            body.span(),
-                            "lambda-void",
-                            "incompatible types: lambda body is not compatible with a void functional interface"
-                                .to_owned(),
-                        );
+                    if !is_statement_expression(body)
+                        && !ty::is_unknown(actual)
+                        && !ty::is_void(actual)
+                        && self.type_is_certain(actual)
+                    {
+                        compatible = false;
+                        if self.record {
+                            self.report_span(
+                                body.span(),
+                                "lambda-void",
+                                "incompatible types: lambda body is not compatible with a void functional interface"
+                                    .to_owned(),
+                            );
+                        }
                     }
-                } else if !self.constrain(actual, return_target, true, 0) {
-                    if self.record && !ty::is_unknown(actual) {
-                        self.report_span(
-                            body.span(),
-                            "lambda-return",
-                            format!(
-                                "incompatible types: bad return type in lambda expression: {} cannot be converted to {}",
-                                ty::render_type(actual),
-                                ty::render_type(return_target)
-                            ),
-                        );
+                } else {
+                    let proper = ty::is_proper_type(actual) && ty::is_proper_type(return_target);
+                    let ok = if ty::has_inference_var(return_target) {
+                        self.constrain(actual, return_target, true, 0)
+                    } else if !proper {
+                        true
+                    } else {
+                        self.is_assignable_value(Some(body), actual, return_target)
+                    };
+                    if !ok {
+                        let certain = proper
+                            && !ty::is_unknown(actual)
+                            && !ty::is_unknown(return_target)
+                            && self.type_is_certain(actual)
+                            && self.type_is_certain(return_target);
+                        if certain {
+                            compatible = false;
+                            if self.record {
+                                self.report_lambda_conversion(
+                                    body.span(),
+                                    format!(
+                                        "incompatible types: bad return type in lambda expression: {} cannot be converted to {}",
+                                        ty::render_type(actual),
+                                        ty::render_type(return_target)
+                                    ),
+                                    actual,
+                                    return_target,
+                                );
+                            }
+                        }
                     }
-                    self.lambda_stack.pop();
-                    self.lambda_param_counts.pop();
-                    self.pop_scope();
-                    return false;
                 }
             }
             LambdaBody::Block(block) => {
                 if expect_void {
-                    self.return_targets.push((ty::void_type(), false));
+                    self.return_targets.push((ty::void_type(), false, true));
                 } else {
-                    self.return_targets.push((return_target, true));
+                    self.return_targets.push((return_target, true, true));
                 }
+                self.lambda_block_failures.push(false);
                 self.walk_block(block);
+                let failed = self.lambda_block_failures.pop().unwrap_or(false);
                 self.return_targets.pop();
                 let target_is_object_like = ty::class_name(return_target)
                     .is_some_and(|name| name.as_ref() == "java.lang.Object")
                     || matches!(ty::get(return_target), ty::Ty::Var(_));
-                if !expect_void
-                    && self.record
+                let missing_return = !expect_void
                     && !target_is_object_like
-                    && block_completes_normally(block)
-                {
+                    && ty::is_proper_type(return_target)
+                    && block_completes_normally(block);
+                if missing_return && self.record {
                     self.report_span(
                         lambda.span,
                         "lambda-return",
@@ -7605,12 +8950,15 @@ impl Engine<'_> {
                             .to_owned(),
                     );
                 }
+                if failed || missing_return {
+                    compatible = false;
+                }
             }
         }
         self.lambda_stack.pop();
         self.lambda_param_counts.pop();
         self.pop_scope();
-        true
+        compatible
     }
     fn lambda_void_compatible(lambda: &LambdaExpr) -> bool {
         match &lambda.body {
@@ -7723,7 +9071,7 @@ impl Engine<'_> {
             }
         }
         self.lambda_stack.push(lambda.span);
-        self.return_targets.push((ty::unknown(), false));
+        self.return_targets.push((ty::unknown(), false, true));
         match &lambda.body {
             LambdaBody::Expr(body) => {
                 self.infer_expr_with_expected(body, None);
@@ -7734,6 +9082,26 @@ impl Engine<'_> {
         self.lambda_stack.pop();
     }
     fn adapt_method_ref(
+        &mut self,
+        method_ref: &java_lang::ast::MethodRefExpr,
+        target: TypeId,
+    ) -> bool {
+        let resolved = self.shallow_resolve(target, 0);
+        let span = method_ref.span();
+        let cacheable =
+            !self.record && self.active_infer_vars.is_empty() && !ty::has_inference_var(resolved);
+        let cache_key = (span.start(), span.end(), resolved);
+        if cacheable && let Some(&result) = self.trial_cache.get(&cache_key) {
+            return result;
+        }
+        let result = self.adapt_method_ref_inner(method_ref, target);
+        if cacheable {
+            self.trial_cache.insert(cache_key, result);
+        }
+        result
+    }
+
+    fn adapt_method_ref_inner(
         &mut self,
         method_ref: &java_lang::ast::MethodRefExpr,
         target: TypeId,
@@ -7772,6 +9140,12 @@ impl Engine<'_> {
         let expect_void = ty::is_void(sam_return);
         let snapshot = self.snapshot_bounds();
         let active_start = self.active_infer_vars.len();
+        let saved_candidates = self.method_ref_candidates_seen;
+        let saved_arity = self.method_ref_arity_seen;
+        self.method_ref_candidates_seen = false;
+        self.method_ref_arity_seen = false;
+        self.last_ref_choice = None;
+        let mut ref_receiver_key: Option<String> = None;
         let result = match &method_ref.target {
             java_lang::ast::MethodRefTarget::ArrayType(ast_ty) => {
                 let ctx = self.parse_ctx();
@@ -7783,13 +9157,19 @@ impl Engine<'_> {
             }
             java_lang::ast::MethodRefTarget::Expr(expr) => {
                 let receiver = self.infer_expr(expr, None);
-                self.adapt_bound_method_ref(
+                let receiver_key =
+                    crate::debug::oracle::normalize_erased(&ty::erased_name(receiver));
+                let ok = self.adapt_bound_method_ref(
                     receiver,
                     &method_ref.method_name.name,
                     &sam_params,
                     sam_return,
                     expect_void,
-                )
+                );
+                if ok {
+                    ref_receiver_key = Some(receiver_key);
+                }
+                ok
             }
             java_lang::ast::MethodRefTarget::Super(_) => {
                 let receiver = self.super_type_of(self.current_self_ty());
@@ -7852,14 +9232,42 @@ impl Engine<'_> {
                         }
                     }
                 }
+                if value_target.is_none() && path.segments.len() > 1 && !has_type_args {
+                    let ctx = self.parse_ctx();
+                    let full_key = self.universe.resolve_class_key(&full, &ctx);
+                    if self.universe.class_info(&full_key).is_none() {
+                        let first = &path.segments[0].ident;
+                        let first_expr = Expr::Ident(first.clone());
+                        if self.expr_type_name(&first_expr).is_some() {
+                            let mut expr = first_expr;
+                            for segment in &path.segments[1..] {
+                                expr = Expr::FieldAccess(java_lang::ast::FieldAccessExpr {
+                                    target: Box::new(expr),
+                                    dot_span: segment.ident.span(),
+                                    field: segment.ident.clone(),
+                                });
+                            }
+                            let receiver = self.infer_expr(&expr, None);
+                            if !ty::is_unknown(receiver) {
+                                value_target = Some(receiver);
+                            }
+                        }
+                    }
+                }
                 if let Some(receiver) = value_target {
-                    self.adapt_bound_method_ref(
+                    let receiver_key =
+                        crate::debug::oracle::normalize_erased(&ty::erased_name(receiver));
+                    let ok = self.adapt_bound_method_ref(
                         receiver,
                         &method_ref.method_name.name,
                         &sam_params,
                         sam_return,
                         expect_void,
-                    )
+                    );
+                    if ok {
+                        ref_receiver_key = Some(receiver_key);
+                    }
+                    ok
                 } else {
                     let ctx = self.parse_ctx();
                     let key = self.universe.resolve_class_key(&full, &ctx);
@@ -7889,21 +9297,30 @@ impl Engine<'_> {
                         }
                         return true;
                     }
-                    self.adapt_type_method_ref(
+                    let receiver_key = crate::debug::oracle::normalize_erased(&key);
+                    let ok = self.adapt_type_method_ref(
                         path,
                         &method_ref.method_name.name,
                         &sam_params,
                         sam_return,
                         expect_void,
-                    )
+                    );
+                    if ok {
+                        ref_receiver_key = Some(receiver_key);
+                    }
+                    ok
                 }
             }
         };
+        let structural_failure = self.method_ref_candidates_seen && !self.method_ref_arity_seen;
+        self.method_ref_candidates_seen = saved_candidates;
+        self.method_ref_arity_seen = saved_arity;
         if !result {
             self.restore_bounds(&snapshot);
             if self.record
                 && self.lambda_stack.is_empty()
-                && !type_contains_open_var(target_resolved)
+                && !ty::is_unknown(target_resolved)
+                && (!type_contains_open_var(target_resolved) || structural_failure)
             {
                 let message = if method_ref.method_name.name == "new" {
                     "incompatible types: invalid constructor reference"
@@ -7912,6 +9329,39 @@ impl Engine<'_> {
                 };
                 self.report_span(method_ref.span(), "invalid-method-ref", message.to_owned());
             }
+        }
+        if let Some((chosen, kind)) = if result {
+            self.last_ref_choice.take()
+        } else {
+            self.last_ref_choice = None;
+            None
+        } && self.record
+            && !self.synthetic(method_ref.span().start(), method_ref.span().end())
+        {
+            let (s, e) = self.mapped(method_ref.span().start(), method_ref.span().end());
+            let kind = match kind {
+                RefKind::Constructor => MethodRefKind::Constructor,
+                RefKind::Static => MethodRefKind::Static,
+                RefKind::Bound => MethodRefKind::Bound,
+                RefKind::Unbound => MethodRefKind::Unbound,
+            };
+            let owner_key = chosen.owner_key.clone();
+            let receiver_key = ref_receiver_key
+                .filter(|key| !key.is_empty() && key != "unknown")
+                .unwrap_or_else(|| owner_key.clone());
+            let name = chosen.member.name.clone();
+            let erased_params = chosen.member.params.clone();
+            self.analysis.method_refs.push(MethodRefRecord {
+                start: s,
+                end: e,
+                owner_key,
+                receiver_key,
+                name,
+                erased_params,
+                is_static: chosen.member.is_static,
+                is_constructor: chosen.member.is_constructor(),
+                kind,
+            });
         }
         self.active_infer_vars.truncate(active_start);
         result
@@ -7946,6 +9396,10 @@ impl Engine<'_> {
             .filter(|m| m.member.is_method() && !m.member.is_static)
             .collect();
         for candidate in candidates {
+            self.method_ref_candidates_seen = true;
+            if method_ref_arity_possible(&candidate, sam_params.len(), RefKind::Bound) {
+                self.method_ref_arity_seen = true;
+            }
             if self.try_method_ref_candidate(
                 &candidate,
                 sam_params,
@@ -8027,6 +9481,10 @@ impl Engine<'_> {
                 .filter(|m| m.member.is_constructor())
                 .collect();
             for candidate in candidates {
+                self.method_ref_candidates_seen = true;
+                if method_ref_arity_possible(&candidate, sam_params.len(), RefKind::Constructor) {
+                    self.method_ref_arity_seen = true;
+                }
                 if self.try_method_ref_candidate(
                     &candidate,
                     sam_params,
@@ -8054,6 +9512,10 @@ impl Engine<'_> {
             } else {
                 RefKind::Unbound
             };
+            self.method_ref_candidates_seen = true;
+            if method_ref_arity_possible(&candidate, sam_params.len(), kind) {
+                self.method_ref_arity_seen = true;
+            }
             if self.try_method_ref_candidate(
                 &candidate,
                 sam_params,
@@ -8093,6 +9555,8 @@ impl Engine<'_> {
         if !ok {
             self.restore_bounds(&snapshot);
             self.active_infer_vars.truncate(active_start);
+        } else {
+            self.last_ref_choice = Some((candidate.clone(), kind));
         }
         ok
     }
@@ -8132,27 +9596,83 @@ impl Engine<'_> {
             .map(|&p| ty::substitute(p, &decl_map))
             .collect();
         let return_ty = ty::substitute(candidate.return_type(), &decl_map);
-        match kind {
-            RefKind::Constructor | RefKind::Static | RefKind::Bound => {
+        fn check_params(
+            engine: &mut Engine<'_>,
+            sam_params: &[TypeId],
+            params: &[TypeId],
+            varargs: bool,
+        ) -> bool {
+            if varargs && sam_params.len() != params.len() {
+                let fixed = params.len().saturating_sub(1);
+                if sam_params.len() < fixed || params.is_empty() {
+                    return false;
+                }
+                for (i, &sam_param) in sam_params.iter().enumerate() {
+                    let formal = if i < fixed {
+                        params[i]
+                    } else {
+                        match ty::array_element(params[fixed]) {
+                            Some(element) => element,
+                            None => return false,
+                        }
+                    };
+                    if !engine.constrain(sam_param, formal, true, 0) {
+                        return false;
+                    }
+                }
+                true
+            } else {
                 if sam_params.len() != params.len() {
                     return false;
                 }
                 for (i, &sam_param) in sam_params.iter().enumerate() {
-                    if !self.constrain(sam_param, params[i], true, 0) {
+                    if !engine.constrain(sam_param, params[i], true, 0) {
                         return false;
                     }
                 }
+                true
+            }
+        }
+        match kind {
+            RefKind::Constructor | RefKind::Static | RefKind::Bound => {
+                if !check_params(self, sam_params, &params, candidate.member.is_varargs) {
+                    return false;
+                }
             }
             RefKind::Unbound => {
-                if sam_params.len() != params.len() + 1 {
-                    return false;
-                }
-                if !self.constrain(sam_params[0], receiver_ty, false, 0) {
-                    return false;
-                }
-                for (i, &param) in params.iter().enumerate() {
-                    if !self.constrain(sam_params[i + 1], param, true, 0) {
+                if candidate.member.is_varargs && sam_params.len() != params.len() + 1 {
+                    let fixed = params.len().saturating_sub(1);
+                    if sam_params.len() < fixed + 1 {
                         return false;
+                    }
+                    if !self.constrain(sam_params[0], receiver_ty, false, 0) {
+                        return false;
+                    }
+                    for (index, &sam_param) in sam_params.iter().enumerate().skip(1) {
+                        let formal_index = index - 1;
+                        let formal = if formal_index < fixed {
+                            params.get(formal_index).copied()
+                        } else {
+                            params.get(fixed).and_then(|&p| ty::array_element(p))
+                        };
+                        let Some(formal) = formal else {
+                            return false;
+                        };
+                        if !self.constrain(sam_param, formal, true, 0) {
+                            return false;
+                        }
+                    }
+                } else {
+                    if sam_params.len() != params.len() + 1 {
+                        return false;
+                    }
+                    if !self.constrain(sam_params[0], receiver_ty, false, 0) {
+                        return false;
+                    }
+                    for (i, &param) in params.iter().enumerate() {
+                        if !self.constrain(sam_params[i + 1], param, true, 0) {
+                            return false;
+                        }
                     }
                 }
             }
@@ -8403,6 +9923,286 @@ impl Engine<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn analysis_snapshot(model: &SemanticModel) -> Vec<String> {
+        let mut out = Vec::new();
+        let Some(analysis) = model.analysis.as_ref() else {
+            out.push("no-analysis".to_owned());
+            return out;
+        };
+        for l in &analysis.locals {
+            out.push(format!(
+                "L {} {} {} {} {} {}",
+                l.name, l.display, l.detail, l.name_start, l.name_end, l.owner_type
+            ));
+        }
+        for c in &analysis.calls {
+            out.push(format!(
+                "C {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+                c.name,
+                c.name_start,
+                c.name_end,
+                c.is_constructor,
+                ty::render_type(c.receiver_ty),
+                c.arg_types
+                    .iter()
+                    .map(|&t| ty::render_type(t))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                c.param_types
+                    .iter()
+                    .map(|&t| ty::render_type(t))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                ty::render_type(c.return_ty),
+                c.signature,
+                c.owner_key,
+                c.owner_name,
+                c.is_varargs,
+                c.is_static,
+                c.checked_throws
+                    .iter()
+                    .map(|&t| ty::render_type(t))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ));
+        }
+        for f in &analysis.fields {
+            out.push(format!(
+                "F {} {} {} {} {} {}",
+                f.name,
+                f.name_start,
+                f.name_end,
+                ty::render_type(f.ty),
+                f.owner_key,
+                f.is_static
+            ));
+        }
+        for r in &analysis.method_refs {
+            out.push(format!(
+                "R {} {} {} {} {} {} {}",
+                r.start,
+                r.end,
+                r.owner_key,
+                r.receiver_key,
+                r.name,
+                r.erased_params
+                    .iter()
+                    .map(|&t| ty::render_type(t))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                r.kind as u8
+            ));
+        }
+        let mut exprs: Vec<String> = analysis
+            .exprs
+            .iter()
+            .map(|e| {
+                format!(
+                    "E {} {} {} {} {}",
+                    e.start,
+                    e.end,
+                    ty::render_type(e.ty),
+                    e.is_type,
+                    e.static_context
+                )
+            })
+            .collect();
+        exprs.sort();
+        out.extend(exprs);
+        let mut diags: Vec<String> = analysis
+            .diagnostics
+            .iter()
+            .map(|d| {
+                format!(
+                    "D {} {} {} {} {} {} {} {} {} {}",
+                    d.start,
+                    d.end,
+                    d.severity,
+                    d.code,
+                    d.message,
+                    d.from_type.map(ty::render_type).unwrap_or_default(),
+                    d.to_type.map(ty::render_type).unwrap_or_default(),
+                    d.castable,
+                    d.unwrap_optional,
+                    d.conversion_context as u8,
+                )
+            })
+            .collect();
+        diags.sort();
+        out.extend(diags);
+        for l in &model.locals {
+            out.push(format!(
+                "ML {} {} {} {} {}",
+                l.name, l.type_display, l.detail, l.name_start, l.name_end
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn incremental_analysis_matches_fresh_on_random_edits() {
+        let base = r#"package demo;
+import java.util.*;
+class Sample {
+  private int value = 1;
+  private final String name = "x";
+  String helper(int x) { return name + x; }
+  int compute(List<String> items, int n) {
+    int total = value;
+    for (String item : items) {
+      if (item.length() > n) { total += item.length(); }
+    }
+    Runnable r = () -> { int local = total + 1; value = local; };
+    Function<String, Integer> f = String::length;
+    r.run();
+    return f.apply(name) + total;
+  }
+}
+"#;
+        let _ = crate::builtins::builtins();
+        let mut text = base.to_owned();
+        let parse = |text: &str, previous: Option<(&SemanticModel, &str)>| {
+            crate::model::with_flow_analysis(|| {
+                crate::model::with_builtin_fallback(|| {
+                    if let Some((prev, old)) = previous {
+                        SemanticModel::parse_with_error_analyzed_incremental(
+                            text,
+                            Some((prev, old)),
+                            true,
+                        )
+                    } else {
+                        SemanticModel::parse_with_error_analyzed_with_workspace(text)
+                    }
+                })
+            })
+        };
+        let (mut model, _) = parse(&text, None);
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        let snippets = [
+            "int t = 0;
+",
+            "total = total + 1;
+",
+            "if (total > 2) { total--; }
+",
+            "String s = item.trim();
+",
+            "// comment
+",
+            "n += 1;
+",
+            "value = n;
+",
+        ];
+        let mut body_start = text.find("int total = value;").unwrap();
+        let mut body_end = text.rfind("    return f.apply(name) + total;").unwrap();
+        for _step in 0..200 {
+            let old = text.clone();
+            let op = next() % 7;
+            let pos = if op < 4 {
+                body_start + next() % (body_end - body_start)
+            } else {
+                next() % text.len().max(1)
+            };
+            match op {
+                0 | 4 => {
+                    text.insert(pos, ' ');
+                }
+                1 => {
+                    let p = (body_start + next() % (body_end - body_start)).min(text.len());
+                    text.insert_str(p, snippets[next() % snippets.len()]);
+                }
+                2 => {
+                    if body_end > body_start + 4 {
+                        let p = body_start + next() % (body_end - body_start - 2);
+                        text.replace_range(p..p + 1, "");
+                    }
+                }
+                3 => {
+                    let p = (body_start + next() % (body_end - body_start)).min(text.len());
+                    text.insert(p, 'x');
+                }
+                5 => {
+                    let from = text.find("helper(int x)").unwrap_or(0);
+                    if from > 0 {
+                        text.replace_range(from..from + 6, "helpXr");
+                    }
+                }
+                _ => {
+                    if let Some(p) = text.find("import java.util.*;") {
+                        if text.len() > p + 22 {
+                            text.replace_range(p..p + 19, "");
+                        }
+                    }
+                }
+            }
+            if text == old {
+                continue;
+            }
+            body_start = text.find("int total = value;").unwrap_or(0);
+            body_end = text
+                .rfind("    return f.apply(name) + total;")
+                .unwrap_or(text.len());
+            let previous = model
+                .as_ref()
+                .map(|previous_model| (previous_model, old.as_str()));
+            let (incremental, _) = parse(&text, previous);
+            let (fresh, _) = SemanticModel::parse_with_error_analyzed_with_workspace(&text);
+            match (&incremental, &fresh) {
+                (Some(i), Some(f)) => {
+                    assert_eq!(
+                        analysis_snapshot(i),
+                        analysis_snapshot(f),
+                        "incremental differs after edit at step {_step}
+{text}"
+                    );
+                }
+                (None, None) => {}
+                _ => panic!("parse mismatch after step {_step}"),
+            }
+            model = incremental;
+        }
+    }
+    #[test]
+    fn body_edit_invalidates_declaration_diagnostics() {
+        crate::builtins::builtins();
+        let old = "class T { int a = b; int b = 1; }";
+        let new = "class T { int a = 1; int b = 1; }";
+        let (old_model, _) = SemanticModel::parse_with_error_analyzed(old);
+        let old_model = old_model.unwrap();
+        let (incremental, _) = SemanticModel::parse_with_error_analyzed_incremental(
+            new,
+            Some((&old_model, old)),
+            false,
+        );
+        let incremental = incremental.unwrap();
+        let (fresh, _) = SemanticModel::parse_with_error_analyzed(new);
+        let fresh = fresh.unwrap();
+        let messages = |model: &SemanticModel| {
+            model
+                .analysis
+                .as_ref()
+                .unwrap()
+                .diagnostics
+                .iter()
+                .map(|d| d.message.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(messages(&incremental), messages(&fresh));
+        assert!(messages(&fresh).is_empty(), "{:?}", messages(&fresh));
+        assert!(
+            !messages(&old_model).is_empty(),
+            "old forward reference should be reported"
+        );
+    }
+
     #[test]
     fn resolves_inherited_method_via_workspace() {
         use std::sync::Arc;

@@ -1442,8 +1442,8 @@ fn generated_info_cell() -> &'static RwLock<GeneratedInfo> {
 fn generated_info_snapshot() -> GeneratedInfo {
     generated_info_cell()
         .read()
-        .map(|info| info.clone())
-        .unwrap_or_default()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 fn is_java_identifier_segment(segment: &str) -> bool {
@@ -1663,7 +1663,10 @@ pub fn configure_generated(root: &Path) {
         info.roots_present = true;
         scan_generated_root(&generated_root, &mut info);
     }
-    if let Ok(mut guard) = generated_info_cell().write() {
+    {
+        let mut guard = generated_info_cell()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         *guard = info;
     }
 }

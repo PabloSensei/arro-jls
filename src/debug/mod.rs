@@ -23,7 +23,10 @@
     clippy::identity_op,
     clippy::io_other_error
 )]
+pub mod classwriter;
 pub mod evaluate;
+pub mod format;
+pub mod names;
 pub mod oracle;
 pub mod protocol;
 pub mod session;
@@ -147,18 +150,22 @@ impl DebugManager {
 }
 
 fn accept_debug_client(listener: TcpListener, root: Option<PathBuf>) {
-    let Ok((stream, _)) = listener.accept() else {
-        return;
-    };
-    drop(listener);
-    let _ = stream.set_nodelay(true);
-    let config = SessionConfig {
-        root,
-        project: None,
-    };
-    if let Err(error) = session::spawn(stream, config) {
-        eprintln!("arro-jls: cannot start the debug session: {error}");
-    }
+    crate::panic_guard::install_hook();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        drop(listener);
+        let _ = stream.set_nodelay(true);
+        let config = SessionConfig {
+            root,
+            project: None,
+        };
+        if let Err(error) = session::spawn(stream, config) {
+            eprintln!("arro-jls: cannot start the debug session: {error}");
+        }
+    }));
+    let _ = outcome;
 }
 
 /// Whether a workspace/executeCommand request belongs to the debugger.

@@ -1943,6 +1943,18 @@ fn repair_error(source: &mut Sourced, tokens: &[RTok], error: &java_lang::Error)
         return true;
     }
 
+    if message == "expected type"
+        && brace_depth_before(tokens, idx) == 1
+        && previous.is_some_and(|token| token.kind == RKind::Punct('}'))
+        && let Some(close_index) = tokens[..idx]
+            .iter()
+            .rposition(|token| token.kind == RKind::Punct('}'))
+    {
+        let close = tokens[close_index];
+        source.apply_edit(close.start, close.end, "");
+        return true;
+    }
+
     if message == "expected identifier" {
         if let Some(previous) = previous {
             if previous.kind == RKind::Punct('.') {
@@ -2079,7 +2091,18 @@ pub fn parse_repaired(text: &str) -> Option<RepairedParse> {
 /// Parses `text` tolerantly and also reports the first syntax error in the
 /// original coordinates when the original source was invalid.
 pub fn parse_repaired_checked(text: &str) -> (Option<RepairedParse>, Option<Issue>) {
-    if let Some(unit) = crate::compat::parse_compat(text) {
+    parse_repaired_checked_mode(text, false)
+}
+
+pub fn parse_repaired_checked_broken(text: &str) -> (Option<RepairedParse>, Option<Issue>) {
+    parse_repaired_checked_mode(text, true)
+}
+
+fn parse_repaired_checked_mode(
+    text: &str,
+    assume_broken: bool,
+) -> (Option<RepairedParse>, Option<Issue>) {
+    if !assume_broken && let Some(unit) = crate::compat::parse_compat(text) {
         return (
             Some(RepairedParse {
                 unit,
@@ -2089,7 +2112,7 @@ pub fn parse_repaired_checked(text: &str) -> (Option<RepairedParse>, Option<Issu
             None,
         );
     }
-    if let Ok(unit) = java_lang::parse_str::<CompilationUnit>(text) {
+    if !assume_broken && let Ok(unit) = java_lang::parse_str::<CompilationUnit>(text) {
         return (
             Some(RepairedParse {
                 unit,
@@ -2186,6 +2209,7 @@ mod tests {
             unit,
             map,
             affected,
+            ..
         } = parse_repaired(text).unwrap_or_else(|| panic!("{name}: repair failed for {text:?}"));
         for &(start, end) in &affected {
             assert!(
@@ -2209,6 +2233,24 @@ mod tests {
             );
         }
         (unit, map)
+    }
+
+    #[test]
+    fn missing_method_brace_keeps_type_declaration() {
+        let text = "package demo;
+public class Broken {
+    void first() { }
+    foo();
+}
+";
+        let (model, _) = crate::model::SemanticModel::parse_with_error(text);
+        let model = model.expect("repaired");
+        assert_eq!(model.package, "demo");
+        assert!(
+            model.types.iter().any(|ty| ty.name == "Broken"),
+            "class declaration lost: {:?}",
+            model.types.iter().map(|t| &t.name).collect::<Vec<_>>()
+        );
     }
 
     #[test]

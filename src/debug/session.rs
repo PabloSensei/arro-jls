@@ -26,6 +26,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::BufReader;
 use std::net::TcpStream;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
@@ -62,6 +63,7 @@ pub enum Incoming {
 
 /// Starts the reader and session threads for one accepted DAP client.
 pub fn spawn(stream: TcpStream, config: SessionConfig) -> std::io::Result<()> {
+    crate::panic_guard::install_hook();
     let reader = stream.try_clone()?;
     let (sender, receiver) = channel();
     let reader_sender = sender.clone();
@@ -72,8 +74,13 @@ pub fn spawn(stream: TcpStream, config: SessionConfig) -> std::io::Result<()> {
         .name("arro-jls-debug-session".to_owned())
         .stack_size(4 * 1024 * 1024)
         .spawn(move || {
-            let mut session = Session::new(stream, receiver, sender, config);
-            session.run();
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                let mut session = Session::new(stream, receiver, sender, config);
+                session.run();
+            }));
+            if outcome.is_err() {
+                // The hook already logged one line; the session thread is done.
+            }
         })?;
     Ok(())
 }
@@ -81,40 +88,30 @@ pub fn spawn(stream: TcpStream, config: SessionConfig) -> std::io::Result<()> {
 fn dap_reader(stream: TcpStream, sender: Sender<Incoming>) {
     let mut reader = BufReader::new(stream);
     loop {
-        match read_dap_frame(&mut reader) {
-            Ok(Some(body)) => {
-                let message: Value = match serde_json::from_slice(&body) {
-                    Ok(message) => message,
-                    Err(_) => {
-                        let _ = sender.send(Incoming::DapClosed);
-                        return;
-                    }
-                };
-                if sender.send(Incoming::Dap(message)).is_err() {
-                    return;
-                }
-            }
-            Ok(None) => {
-                let _ = sender.send(Incoming::DapClosed);
-                return;
-            }
-            Err(_) => {
-                let _ = sender.send(Incoming::DapClosed);
-                return;
-            }
+        let frame = catch_unwind(AssertUnwindSafe(|| match read_dap_frame(&mut reader) {
+            Ok(Some(body)) => serde_json::from_slice::<Value>(&body).ok(),
+            Ok(None) | Err(_) => None,
+        }));
+        let Ok(Some(message)) = frame else {
+            let _ = sender.send(Incoming::DapClosed);
+            return;
+        };
+        if sender.send(Incoming::Dap(message)).is_err() {
+            return;
         }
     }
 }
 
 fn jdwp_reader(mut stream: TcpStream, sender: Sender<Incoming>) {
     loop {
-        match read_jdwp_packet(&mut stream) {
-            Ok(Some(packet)) => {
+        let packet = catch_unwind(AssertUnwindSafe(|| read_jdwp_packet(&mut stream)));
+        match packet {
+            Ok(Ok(Some(packet))) => {
                 if sender.send(Incoming::Packet(packet)).is_err() {
                     return;
                 }
             }
-            Ok(None) | Err(_) => {
+            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
                 let _ = sender.send(Incoming::JdwpClosed);
                 return;
             }
@@ -128,6 +125,7 @@ pub struct ClassInfo {
     pub type_tag: u8,
     pub signature: String,
     pub package: String,
+    pub mods: Option<u32>,
     pub source_file: Option<String>,
     pub source_loaded: bool,
     pub fields: Option<Vec<JdwpField>>,
@@ -361,6 +359,20 @@ pub struct Session {
     next_handle_id: i64,
     pinned_objects: HashSet<u64>,
     pub(crate) last_return_value: Option<(JValue, String)>,
+    pub(crate) lambda_cache: crate::debug::evaluate::LambdaCache,
+    pub(crate) oracle_cache: crate::debug::oracle::OracleCache,
+    pub(crate) eval_context_cache:
+        HashMap<PathBuf, (u128, u64, crate::debug::evaluate::EvalContext)>,
+    pub(crate) eval_parse_cache: HashMap<
+        String,
+        (
+            Option<java_lang::ast::Expr>,
+            Option<Vec<java_lang::ast::Stmt>>,
+        ),
+    >,
+    pub(crate) frames_dirty: bool,
+    pub(crate) name_resolution_cache: HashMap<(u64, String), Option<u64>>,
+    pub(crate) hex_values: bool,
 
     last_exception: ExceptionStop,
     last_redefined: SystemTime,
@@ -445,6 +457,13 @@ impl Session {
             next_handle_id: 1,
             pinned_objects: HashSet::new(),
             last_return_value: None,
+            lambda_cache: crate::debug::evaluate::LambdaCache::default(),
+            oracle_cache: crate::debug::oracle::OracleCache::default(),
+            eval_context_cache: HashMap::new(),
+            eval_parse_cache: HashMap::new(),
+            frames_dirty: false,
+            name_resolution_cache: HashMap::new(),
+            hex_values: false,
             last_exception: ExceptionStop::default(),
             last_redefined: SystemTime::now(),
             step_targets: HashMap::new(),
@@ -525,7 +544,7 @@ impl Session {
                 continue;
             }
             if let Some(packet) = self.pending_packets.pop_front() {
-                self.handle_jdwp_packet(&packet);
+                self.handle_jdwp_packet_guarded(&packet);
                 continue;
             }
             if self.jdwp_closed {
@@ -534,7 +553,7 @@ impl Session {
             }
             match self.incoming.recv() {
                 Ok(Incoming::Dap(message)) => self.handle_dap(message),
-                Ok(Incoming::Packet(packet)) => self.handle_jdwp_packet(&packet),
+                Ok(Incoming::Packet(packet)) => self.handle_jdwp_packet_guarded(&packet),
                 Ok(Incoming::DapClosed) => {
                     self.dap_closed = true;
                 }
@@ -545,6 +564,43 @@ impl Session {
             }
         }
         self.cleanup();
+    }
+
+    fn reset_transient_state(&mut self) {
+        self.eval_depth = 0;
+        self.suppress_events = false;
+        self.pending_step = None;
+        self.step_request = None;
+        self.frames_dirty = true;
+        self.last_return_value = None;
+        self.lambda_cache = crate::debug::evaluate::LambdaCache::default();
+        self.oracle_cache = crate::debug::oracle::OracleCache::default();
+        self.eval_context_cache.clear();
+        self.eval_parse_cache.clear();
+        self.name_resolution_cache.clear();
+    }
+
+    fn handle_dap(&mut self, message: Value) {
+        let request_seq = message.get("seq").and_then(Value::as_i64).unwrap_or(0);
+        let command = message
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let is_request = message.get("type").and_then(Value::as_str) == Some("request");
+        let outcome = catch_unwind(AssertUnwindSafe(|| self.handle_dap_inner(message)));
+        if outcome.is_err() {
+            self.reset_transient_state();
+            if is_request && let Some(command) = command {
+                self.respond_error(request_seq, &command, "internal error");
+            }
+        }
+    }
+
+    fn handle_jdwp_packet_guarded(&mut self, packet: &[u8]) {
+        let outcome = catch_unwind(AssertUnwindSafe(|| self.handle_jdwp_packet(packet)));
+        if outcome.is_err() {
+            self.reset_transient_state();
+        }
     }
 
     fn cleanup(&mut self) {
@@ -571,7 +627,7 @@ impl Session {
     // DAP requests
     // ------------------------------------------------------------------
 
-    fn handle_dap(&mut self, message: Value) {
+    fn handle_dap_inner(&mut self, message: Value) {
         if message.get("type").and_then(Value::as_str) != Some("request") {
             return;
         }
@@ -583,6 +639,9 @@ impl Session {
         else {
             return;
         };
+        if crate::panic_guard::test_hook_enabled() && command == "__arroTestPanic" {
+            panic!("test debug request panic");
+        }
         let arguments = message.get("arguments").cloned().unwrap_or(Value::Null);
         match command.as_str() {
             "initialize" => {
@@ -701,6 +760,16 @@ impl Session {
             .and_then(Value::as_bool)
         {
             self.show_static_variables = show;
+        }
+        if let Some(hex) = arguments.get("showHex").and_then(Value::as_bool) {
+            self.hex_values = hex;
+        }
+        if let Some(hex) = arguments
+            .get("format")
+            .and_then(|format| format.get("hex"))
+            .and_then(Value::as_bool)
+        {
+            self.hex_values = hex;
         }
         self.step_filters = StepFilters::default();
         self.apply_step_filters(arguments);
@@ -1398,10 +1467,19 @@ impl Session {
             self.respond_error(request_seq, command, "no frame to evaluate in");
             return;
         };
-        self.refresh_frame_id(&mut frame);
+        self.ensure_frame_current(&mut frame);
+        let request_hex = arguments
+            .get("format")
+            .and_then(|format| format.get("hex"))
+            .and_then(Value::as_bool);
+        let previous_hex = self.hex_values;
+        if let Some(hex) = request_hex {
+            self.hex_values = hex;
+        }
         match self.evaluate_text(frame.thread_id, &frame, expression) {
             Ok(value) => {
                 let (text, type_name) = format_value(self, &value, None);
+                self.hex_values = previous_hex;
                 let reference = self.handle_for_value(&value).unwrap_or(0);
                 self.respond_ok(
                     request_seq,
@@ -1413,7 +1491,10 @@ impl Session {
                     }),
                 );
             }
-            Err(error) => self.respond_error(request_seq, command, &error),
+            Err(error) => {
+                self.hex_values = previous_hex;
+                self.respond_error(request_seq, command, &error);
+            }
         }
     }
 }
@@ -1526,7 +1607,7 @@ fn coerce_for_send(tag: u8, value: &JValue) -> Option<JValue> {
         b'J' => Some(JValue::Long(value.as_i64()?)),
         b'F' => Some(JValue::Float(value.as_f64()? as f32)),
         b'D' => Some(JValue::Double(value.as_f64()?)),
-        b'L' | b'[' | b's' | b't' | b'g' | b'c' => match value {
+        b'L' | b'[' | b's' | b't' | b'g' | b'c' | b'l' => match value {
             JValue::Obj { tag, id } => Some(JValue::Obj { tag: *tag, id: *id }),
             JValue::Null => Some(JValue::Null),
             _ => None,

@@ -20,7 +20,7 @@ fn attachments() -> &'static Mutex<HashMap<PathBuf, PathBuf>> {
 }
 
 pub(super) fn attached_source(origin: &crate::builtins::ExternalOrigin) -> Option<PathBuf> {
-    let map = attachments().lock().ok()?;
+    let map = attachments().lock().unwrap_or_else(|e| e.into_inner());
     map.get(&origin.archive)
         .filter(|path| path.exists())
         .cloned()
@@ -89,18 +89,20 @@ pub(super) fn update_source_attachment(_server: &mut Server, params: &Value) -> 
         .and_then(Value::as_str)
         .unwrap_or_default();
     if source.is_empty() {
-        if let Ok(mut map) = attachments().lock() {
-            map.remove(&jar);
-        }
+        attachments()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&jar);
         return json!({"status": "OK"});
     }
     let path = PathBuf::from(source);
     if !path.exists() {
         return json!({"errorMessage": format!("The source path does not exist: {source}")});
     }
-    if let Ok(mut map) = attachments().lock() {
-        map.insert(jar, path);
-    }
+    attachments()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(jar, path);
     json!({"status": "OK"})
 }
 

@@ -793,6 +793,31 @@ pub fn has_inference_var(id: TypeId) -> bool {
     has_inference_var_depth(id, 0)
 }
 
+/// A type that can be compared directly with a lambda body type after
+/// inference: concrete (or parameterized by concrete types), without type
+/// variables, wildcards, intersections or anonymous classes.
+pub fn is_proper_type(id: TypeId) -> bool {
+    is_proper_type_depth(id, 0)
+}
+
+fn is_proper_type_depth(id: TypeId, depth: usize) -> bool {
+    if depth > 24 {
+        return false;
+    }
+    match get(id) {
+        Ty::Unknown | Ty::Var(_) | Ty::Wildcard { .. } | Ty::Intersection(_) => false,
+        Ty::Prim(_) | Ty::Void | Ty::Null => true,
+        Ty::Array(element) => is_proper_type_depth(element, depth + 1),
+        Ty::Class(class_ty) => {
+            !class_ty.name.contains("$anon")
+                && class_ty
+                    .args
+                    .iter()
+                    .all(|&arg| is_proper_type_depth(arg, depth + 1))
+        }
+    }
+}
+
 fn has_inference_var_depth(id: TypeId, depth: usize) -> bool {
     if depth > 6 {
         return true;
@@ -1146,10 +1171,12 @@ impl TypeTextParser<'_> {
     }
 
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes().len()
-            && (self.bytes()[self.pos] as char).is_ascii_whitespace()
-        {
-            self.pos += 1;
+        while let Some(ch) = self.peek() {
+            if ch.is_whitespace() {
+                self.pos += ch.len_utf8();
+            } else {
+                break;
+            }
         }
     }
 

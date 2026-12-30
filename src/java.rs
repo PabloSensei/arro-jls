@@ -109,11 +109,42 @@ pub struct JavaIndex {
 }
 
 pub fn is_ident_start(ch: char) -> bool {
-    ch == '_' || ch == '$' || ch.is_alphabetic()
+    ch == '_' || ch == '$' || ch.is_alphabetic() || is_currency_symbol(ch)
 }
 
 pub fn is_ident_continue(ch: char) -> bool {
-    ch == '_' || ch == '$' || ch.is_alphanumeric()
+    ch == '_'
+        || ch == '$'
+        || ch.is_alphanumeric()
+        || is_combining_mark(ch)
+        || is_currency_symbol(ch)
+}
+
+fn is_combining_mark(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0900..=0x0903
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+            | 0xFE00..=0xFE0F
+            | 0xE0100..=0xE01EF
+    )
+}
+
+fn is_currency_symbol(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0024 | 0x00A2..=0x00A5 | 0x058F | 0x060B | 0x09F2..=0x09F3 | 0x09FB
+            | 0x0AF1 | 0x0BF9 | 0x0E3F | 0x17DB | 0x20A0..=0x20C0 | 0xA838
+            | 0xFDFC | 0xFE69 | 0xFF04 | 0xFFE0..=0xFFE1 | 0xFFE5..=0xFFE6
+    )
 }
 
 fn is_modifier_word(word: &str) -> bool {
@@ -450,9 +481,13 @@ fn validate_escapes(text: &str, start: usize, end: usize, issues: &mut Vec<Issue
                     count += 1;
                 }
                 if count != 4 {
+                    let issue_end = text
+                        .get(i..end)
+                        .and_then(|rest| rest.chars().next())
+                        .map_or((i + 1).min(end), |ch| (i + ch.len_utf8()).min(end));
                     issues.push(Issue {
                         start: escape_start,
-                        end: (i + 1).min(end),
+                        end: issue_end,
                         message: "illegal unicode escape".to_owned(),
                     });
                 }
@@ -469,12 +504,16 @@ fn validate_escapes(text: &str, start: usize, end: usize, issues: &mut Vec<Issue
                 }
             }
             _ => {
+                let escaped_len = text
+                    .get(i..end)
+                    .and_then(|rest| rest.chars().next())
+                    .map_or(1, char::len_utf8);
                 issues.push(Issue {
                     start: escape_start,
-                    end: (i + 1).min(end),
+                    end: (i + escaped_len).min(end),
                     message: "illegal escape character".to_owned(),
                 });
-                i += 1;
+                i += escaped_len;
             }
         }
     }

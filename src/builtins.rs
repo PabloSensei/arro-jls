@@ -204,6 +204,8 @@ class Number implements java.io.Serializable {
     public abstract long longValue();
     public abstract float floatValue();
     public abstract double doubleValue();
+    public byte byteValue() { return 0; }
+    public short shortValue() { return 0; }
 }
 
 final class Integer extends Number implements Comparable<Integer> {
@@ -297,10 +299,21 @@ final class System {
     public static void exit(int status) { }
 }
 
+class StackTraceElement {
+    public String getClassName() { return ""; }
+    public String getMethodName() { return ""; }
+    public String getFileName() { return ""; }
+    public int getLineNumber() { return 0; }
+}
+
 class Throwable {
+    public Throwable initCause(Throwable cause) { return this; }
     public String getMessage() { return ""; }
     public String getLocalizedMessage() { return ""; }
     public Throwable getCause() { return null; }
+    public StackTraceElement[] getStackTrace() { return null; }
+    public void setStackTrace(StackTraceElement[] stackTrace) { }
+    public Throwable fillInStackTrace() { return this; }
     public void printStackTrace() { }
     public String toString() { return ""; }
 }
@@ -880,10 +893,6 @@ impl BuiltinIndex {
         self.external_type_by_fqn(fqn)
     }
 
-    pub fn cached_external_simple(&self, simple: &str) -> Option<Arc<BuiltinType>> {
-        self.external.read().ok()?.simple_cache.get(simple).cloned()
-    }
-
     fn trim_external_cache(state: &mut ExternalState) {
         if state.cache.len() > 1024 {
             state.cache.clear();
@@ -895,7 +904,7 @@ impl BuiltinIndex {
 
     fn external_type_by_fqn(&self, fqn: &str) -> Option<Arc<BuiltinType>> {
         {
-            let state = self.external.read().ok()?;
+            let state = self.external.read().unwrap_or_else(|e| e.into_inner());
             if let Some(found) = state.cache.get(fqn) {
                 return Some(found.clone());
             }
@@ -903,7 +912,7 @@ impl BuiltinIndex {
                 return None;
             }
         }
-        let mut state = self.external.write().ok()?;
+        let mut state = self.external.write().unwrap_or_else(|e| e.into_inner());
         if let Some(found) = state.cache.get(fqn) {
             return Some(found.clone());
         }
@@ -924,7 +933,7 @@ impl BuiltinIndex {
 
     fn external_type_by_simple(&self, simple: &str) -> Option<Arc<BuiltinType>> {
         {
-            let state = self.external.read().ok()?;
+            let state = self.external.read().unwrap_or_else(|e| e.into_inner());
             if let Some(found) = state.simple_cache.get(simple) {
                 return Some(found.clone());
             }
@@ -932,7 +941,7 @@ impl BuiltinIndex {
                 return None;
             }
         }
-        let mut state = self.external.write().ok()?;
+        let mut state = self.external.write().unwrap_or_else(|e| e.into_inner());
         if let Some(found) = state.simple_cache.get(simple) {
             return Some(found.clone());
         }
@@ -963,6 +972,33 @@ impl BuiltinIndex {
 
     pub fn package_of_type(&self, type_name: &str) -> Option<String> {
         self.find_type(type_name).map(|ty| ty.package.clone())
+    }
+
+    /// Whether a package has any indexed JDK/classpath class.
+    pub fn package_exists(&self, package: &str) -> bool {
+        if package.is_empty() {
+            return false;
+        }
+        if self.types.iter().any(|ty| ty.package == package) {
+            return true;
+        }
+        let mut state = self.external.write().unwrap_or_else(|e| e.into_inner());
+        if state.is_empty() {
+            return false;
+        }
+        let package_path = package.replace('.', "/");
+        if state
+            .class_dirs
+            .iter()
+            .any(|dir| dir.join(&package_path).is_dir())
+        {
+            return true;
+        }
+        ensure_package_archives(&mut state);
+        state
+            .package_archives
+            .as_ref()
+            .is_some_and(|index| index.contains_key(&package_path))
     }
 
     pub fn field_type(&self, type_name: &str, field_name: &str) -> Option<String> {
@@ -1291,7 +1327,7 @@ fn ensure_package_archives(state: &mut ExternalState) {
     for archive_path in external_archive_paths(state) {
         ensure_archive_loaded(state, &archive_path);
         if let Some(archive) = state.archives.get(&archive_path) {
-            for entry in archive.class_names() {
+            for entry in archive.sorted_class_names() {
                 if let Some((package, _)) = entry.rsplit_once('/') {
                     let list = index.entry(package.to_owned()).or_default();
                     if list.last() != Some(&archive_path) {
@@ -1487,7 +1523,7 @@ fn build_simple_index_locked(state: &mut ExternalState) {
     for archive_path in external_archive_paths(state) {
         ensure_archive_loaded(state, &archive_path);
         if let Some(archive) = state.archives.get(&archive_path) {
-            for entry in archive.class_names() {
+            for entry in archive.sorted_class_names() {
                 insert_class_index(
                     &mut index,
                     entry,
@@ -1502,7 +1538,7 @@ fn build_simple_index_locked(state: &mut ExternalState) {
     if state.modules_image.is_some() {
         ensure_jimage_loaded(state);
         if let Some(jimage) = state.jimage.as_ref() {
-            for entry in jimage.class_names() {
+            for entry in jimage.sorted_class_names() {
                 insert_class_index(
                     &mut index,
                     entry,
@@ -1533,9 +1569,7 @@ fn find_simple_locked(state: &mut ExternalState, simple: &str) -> Option<Arc<Bui
 /// the jimage of `lib/modules`). Empty for JDK 8 and when no JDK is found.
 pub fn module_names(prefix: &str) -> Vec<String> {
     let index = builtins();
-    let Ok(mut state) = index.external.write() else {
-        return Vec::new();
-    };
+    let mut state = index.external.write().unwrap_or_else(|e| e.into_inner());
     if state.is_empty() {
         return Vec::new();
     }
@@ -1546,7 +1580,7 @@ pub fn module_names(prefix: &str) -> Vec<String> {
 /// `jmods`, the `lib/modules` image otherwise. None for JDK 8 or no JDK.
 pub fn module_origin(name: &str) -> Option<PathBuf> {
     let index = builtins();
-    let mut state = index.external.write().ok()?;
+    let mut state = index.external.write().unwrap_or_else(|e| e.into_inner());
     if state.is_empty() {
         return None;
     }
@@ -1560,9 +1594,7 @@ pub fn generic_type_names() -> Vec<String> {
 /// Collects external class FQNs matching `prefix` for import completion.
 pub fn external_import_candidates(prefix: &str, limit: usize) -> Vec<(String, SymbolKind)> {
     let index = builtins();
-    let Ok(mut state) = index.external.write() else {
-        return Vec::new();
-    };
+    let mut state = index.external.write().unwrap_or_else(|e| e.into_inner());
     if state.is_empty() || limit == 0 {
         return Vec::new();
     }
@@ -1571,7 +1603,7 @@ pub fn external_import_candidates(prefix: &str, limit: usize) -> Vec<(String, Sy
     for archive_path in external_archive_paths(&mut state) {
         ensure_archive_loaded(&mut state, &archive_path);
         if let Some(archive) = state.archives.get(&archive_path) {
-            for entry in archive.class_names() {
+            for entry in archive.sorted_class_names() {
                 if push_external_type(&mut result, &mut seen, entry, prefix, limit) {
                     break;
                 }
@@ -1584,7 +1616,7 @@ pub fn external_import_candidates(prefix: &str, limit: usize) -> Vec<(String, Sy
     if result.len() < limit && state.modules_image.is_some() {
         ensure_jimage_loaded(&mut state);
         if let Some(jimage) = state.jimage.as_ref() {
-            for entry in jimage.class_names() {
+            for entry in jimage.sorted_class_names() {
                 if push_external_type(&mut result, &mut seen, entry, prefix, limit) {
                     break;
                 }
@@ -1643,9 +1675,7 @@ pub fn search_external_symbols(query: &str, limit: usize) -> Vec<(String, Symbol
             }
         }
     }
-    let Ok(mut state) = index.external.write() else {
-        return result;
-    };
+    let mut state = index.external.write().unwrap_or_else(|e| e.into_inner());
     if state.is_empty() {
         return result;
     }
@@ -1779,7 +1809,7 @@ impl ExternalOrigin {
 /// available from the configured classpath/JDK.
 pub fn external_class_origin(fqn: &str) -> Option<ExternalOrigin> {
     let index = builtins();
-    let mut state = index.external.write().ok()?;
+    let mut state = index.external.write().unwrap_or_else(|e| e.into_inner());
     if state.is_empty() {
         return None;
     }
@@ -1831,7 +1861,7 @@ pub fn external_class_origin(fqn: &str) -> Option<ExternalOrigin> {
 /// the configured external classpath or JDK (used for external navigation links).
 pub fn type_archive_path(fqn: &str) -> Option<PathBuf> {
     let index = builtins();
-    let mut state = index.external.write().ok()?;
+    let mut state = index.external.write().unwrap_or_else(|e| e.into_inner());
     if state.is_empty() {
         return None;
     }
@@ -1846,9 +1876,30 @@ pub fn type_archive_path(fqn: &str) -> Option<PathBuf> {
 
 /// Configures the embedded JDK index with project classpath/jars and JDK
 /// jmods/rt.jar so unknown types can be loaded on demand from class files.
+pub fn invalidate_external_names(names: &std::collections::HashSet<String>) {
+    if names.is_empty() {
+        return;
+    }
+    {
+        let mut state = builtins()
+            .external
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let simple =
+            |fqn: &str| -> String { fqn.rsplit(['.', '$']).next().unwrap_or(fqn).to_owned() };
+        state.cache.retain(|fqn, _| !names.contains(&simple(fqn)));
+        state.simple_cache.retain(|name, _| !names.contains(name));
+        state
+            .missing_fqns
+            .retain(|fqn| !names.contains(&simple(fqn)));
+        state.missing_simple.retain(|name| !names.contains(name));
+    }
+}
+
 pub fn configure_external(config: &ProjectConfig) {
     let index = builtins();
-    if let Ok(mut state) = index.external.write() {
+    {
+        let mut state = index.external.write().unwrap_or_else(|e| e.into_inner());
         state.jars = config.jars.clone();
         state.class_dirs = config.class_dirs.clone();
         state.jmods_dir = config.jmods_dir.clone();
@@ -2039,11 +2090,13 @@ mod tests {
             is_non_sealed: false,
             permits: Vec::new(),
         });
-        if let Ok(mut state) = index.external.write() {
+        {
+            let mut state = index.external.write().unwrap_or_else(|e| e.into_inner());
             state.simple_cache.insert("ISO_8859_1".to_owned(), fake);
         }
         assert!(index.find_external_fqn("ISO_8859_1").is_none());
-        if let Ok(mut state) = index.external.write() {
+        {
+            let mut state = index.external.write().unwrap_or_else(|e| e.into_inner());
             state.simple_cache.remove("ISO_8859_1");
         }
     }
@@ -2076,5 +2129,21 @@ mod tests {
             members.iter().map(|m| &m.name).collect::<Vec<_>>()
         );
         configure_external(&ProjectConfig::default());
+    }
+
+    #[test]
+    fn poisoned_external_cache_lock_recovers() {
+        let index = builtins();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = index.external.write().unwrap();
+            panic!("poison the external cache lock");
+        }));
+        assert!(poisoned.is_err());
+        assert!(index.external.read().is_err());
+        assert!(index.external.write().is_err());
+        let _ = index.package_exists("java.lang");
+        let _ = crate::builtins::generic_type_names();
+        let mut state = index.external.write().unwrap_or_else(|e| e.into_inner());
+        state.simple_cache.clear();
     }
 }

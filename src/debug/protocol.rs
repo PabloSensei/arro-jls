@@ -253,7 +253,7 @@ impl<'a> Cursor<'a> {
             b'J' => Value::Long(self.i64()?),
             b'F' => Value::Float(f32::from_bits(self.u32()?)),
             b'D' => Value::Double(f64::from_bits(self.u64()?)),
-            b'L' | b'[' | b's' | b't' | b'g' | b'c' => {
+            b'L' | b'[' | b's' | b't' | b'g' | b'c' | b'l' => {
                 let id = self.object_id()?;
                 if id == 0 {
                     Value::Null
@@ -261,7 +261,7 @@ impl<'a> Cursor<'a> {
                     Value::Obj { tag, id }
                 }
             }
-            _ => return Err(JdwpError::new(0, "unknown JDWP value tag")),
+            other => return Err(JdwpError::new(0, format!("unknown JDWP value tag {other}"))),
         })
     }
 
@@ -416,10 +416,10 @@ impl Builder {
             (b'D', Value::Double(v)) => {
                 self.u64(v.to_bits());
             }
-            (b'L' | b'[' | b's' | b't' | b'g' | b'c', Value::Obj { id, .. }) => {
+            (b'L' | b'[' | b's' | b't' | b'g' | b'c' | b'l', Value::Obj { id, .. }) => {
                 self.object_id(*id);
             }
-            (b'L' | b'[' | b's' | b't' | b'g' | b'c', Value::Null) => {
+            (b'L' | b'[' | b's' | b't' | b'g' | b'c' | b'l', Value::Null) => {
                 self.object_id(0);
             }
             _ => return Err(JdwpError::new(0, "value does not match parameter type")),

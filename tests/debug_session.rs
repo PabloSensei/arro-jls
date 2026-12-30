@@ -853,7 +853,7 @@ class Base {
 "#;
 
 #[test]
-fn expressions_use_type_engine_and_lambdas_are_refused() {
+fn expressions_use_type_engine_and_lambdas_work() {
     let Some((program, jdk)) = build_program("static-types", TYPES_PROGRAM) else {
         return;
     };
@@ -925,25 +925,22 @@ fn expressions_use_type_engine_and_lambdas_are_refused() {
         frame,
         "names.stream().filter(x -> x.length() > 1).toList()",
     );
-    assert_eq!(lambda["success"], false, "{lambda}");
+    assert_eq!(lambda["success"], true, "{lambda}");
     assert!(
-        lambda["message"]
+        lambda["body"]["type"]
             .as_str()
             .unwrap_or_default()
-            .contains("lambdas are not supported"),
+            .contains("List"),
         "{lambda}"
     );
     let method_ref = evaluate_text(
         &mut dap,
         frame,
-        "names.stream().map(String::toUpperCase).toList()",
+        "names.stream().map(String::toUpperCase).collect(java.util.stream.Collectors.joining(\",\"))",
     );
-    assert_eq!(method_ref["success"], false, "{method_ref}");
-    assert!(
-        method_ref["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("method references are not supported"),
+    assert_eq!(method_ref["success"], true, "{method_ref}");
+    assert_eq!(
+        method_ref["body"]["result"], "\"ALPHA,BETA\"",
         "{method_ref}"
     );
     dap.ok("disconnect", json!({"terminateDebuggee": true}));
@@ -1381,6 +1378,8 @@ public class Probe {
         Map<String, Integer> map = new HashMap<>();
         for (int i = 0; i < 300; i++) map.put("k" + i, i);
         String unicode = "\u041f\u0440\u0438\u0432\u0435\u0442 \u4e16\u754c \ud83d\ude00";
+        String όνο = "σημασία";
+        String e\u0301 = "combiné";
         List<String> list = new ArrayList<>(List.of("a", "b"));
         int deep = recurse(150);
         // BREAK
@@ -1447,6 +1446,24 @@ fn set_variable_large_collections_deep_stacks_and_unicode() {
         text.contains("\u{041f}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442}"),
         "unicode result: {unicode}"
     );
+    let name = evaluate_text(&mut dap, frame, "όνο");
+    let name_text = name["body"]["result"].as_str().unwrap_or_default();
+    assert!(name_text.contains("σημασία"), "{name}");
+    let combining = evaluate_text(&mut dap, frame, "e\u{0301}");
+    let combining_text = combining["body"]["result"].as_str().unwrap_or_default();
+    assert!(combining_text.contains("combiné"), "{combining}");
+    let emoji = evaluate_text(&mut dap, frame, "\"😺₽ス中×é\u{0301}\"");
+    let emoji_text = emoji["body"]["result"].as_str().unwrap_or_default();
+    assert!(
+        emoji_text.contains("😺₽ス中×é"),
+        "emoji expression result: {emoji}"
+    );
+    let emoji_len = evaluate_text(&mut dap, frame, "\"😺\".length()");
+    assert_eq!(emoji_len["body"]["result"], "2", "{emoji_len}");
+    let bad = evaluate_text(&mut dap, frame, "₽.");
+    assert_eq!(bad["success"], false, "{bad}");
+    let after_bad = evaluate_text(&mut dap, frame, "1 + 1");
+    assert_eq!(after_bad["body"]["result"], "2", "{after_bad}");
     // setVariable: local, field, static field and array element.
     let scope_ref = scopes_ref(&mut dap, frame);
     let set_local = dap.ok(

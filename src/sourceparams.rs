@@ -59,28 +59,34 @@ fn archive_cache() -> &'static ArchiveCache {
 /// Drops all cached source indexes and lookups (called when the project
 /// classpath or JDK configuration changes).
 pub fn clear() {
-    if let Ok(mut cache) = cache().lock() {
+    {
+        let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
         cache.clear();
     }
-    if let Ok(mut cache) = origin_cache().lock() {
+    {
+        let mut cache = origin_cache().lock().unwrap_or_else(|e| e.into_inner());
         cache.clear();
     }
-    if let Ok(mut cache) = query_cache().lock() {
+    {
+        let mut cache = query_cache().lock().unwrap_or_else(|e| e.into_inner());
         cache.clear();
     }
-    if let Ok(mut cache) = archive_cache().lock() {
+    {
+        let mut cache = archive_cache().lock().unwrap_or_else(|e| e.into_inner());
         cache.clear();
     }
 }
 
 fn open_archive(path: &std::path::Path) -> Option<Arc<crate::archive::Archive>> {
-    if let Ok(cache) = archive_cache().lock() {
+    {
+        let cache = archive_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(found) = cache.get(path) {
             return found.clone();
         }
     }
     let archive = crate::archive::Archive::open_all(path).map(Arc::new);
-    if let Ok(mut cache) = archive_cache().lock() {
+    {
+        let mut cache = archive_cache().lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() > 8 {
             cache.clear();
         }
@@ -90,13 +96,15 @@ fn open_archive(path: &std::path::Path) -> Option<Arc<crate::archive::Archive>> 
 }
 
 fn cached_origin(fqn: &str) -> Option<crate::builtins::ExternalOrigin> {
-    if let Ok(cache) = origin_cache().lock() {
+    {
+        let cache = origin_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(found) = cache.get(fqn) {
             return found.clone();
         }
     }
     let origin = crate::builtins::external_class_origin(fqn);
-    if let Ok(mut cache) = origin_cache().lock() {
+    {
+        let mut cache = origin_cache().lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() > 4096 {
             cache.clear();
         }
@@ -334,7 +342,8 @@ fn load_source_index(fqn: &str) -> Option<Arc<SourceFileIndex>> {
     let source_relative = origin.source_relative()?;
     let (source_archive, candidates) = origin.source_location()?;
     let key = format!("{}::{}", source_archive.display(), source_relative);
-    if let Ok(cache) = cache().lock() {
+    {
+        let cache = cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(found) = cache.get(&key) {
             return found.clone();
         }
@@ -348,7 +357,8 @@ fn load_source_index(fqn: &str) -> Option<Arc<SourceFileIndex>> {
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|text| index_source(&text))
         .map(Arc::new);
-    if let Ok(mut cache) = cache().lock() {
+    {
+        let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() > 256 {
             cache.clear();
         }
@@ -410,7 +420,8 @@ pub fn parameter_names(
     if arity == 0 || !fqn.contains('.') {
         return None;
     }
-    if let Ok(cache) = query_cache().lock() {
+    {
+        let cache = query_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(found) = cache
             .get(fqn)
             .and_then(|by_member| by_member.get(member_name))
@@ -426,7 +437,8 @@ pub fn parameter_names(
         }
     }
     let result = parameter_names_inner(fqn, member_name, is_constructor, arity, type_hints);
-    if let Ok(mut cache) = query_cache().lock() {
+    {
+        let mut cache = query_cache().lock().unwrap_or_else(|e| e.into_inner());
         let total: usize = cache.values().map(|map| map.len()).sum();
         if total > 4096 {
             cache.clear();

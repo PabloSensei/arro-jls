@@ -7721,3 +7721,169 @@ fn diagnostics_stay_consistent_during_scan_and_background_edits() {
     }
     fresh.shutdown();
 }
+
+#[test]
+fn diagnostics_for_mutation_regression_programs() {
+    let root = project_dir("mutation-regression");
+    let programs = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tools")
+        .join("javac-compare")
+        .join("programs");
+    let invalid_dir = root.join("invalid");
+    let valid_dir = root.join("valid");
+    std::fs::create_dir_all(&invalid_dir).unwrap();
+    std::fs::create_dir_all(&valid_dir).unwrap();
+    let mut invalid_files = Vec::new();
+    for entry in std::fs::read_dir(programs.join("invalid")).unwrap() {
+        let path = entry.unwrap().path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("Mut") || !name.ends_with(".java") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let target = invalid_dir.join(name);
+        std::fs::write(&target, &text).unwrap();
+        invalid_files.push((name.to_owned(), target, text));
+    }
+    let mut valid_files = Vec::new();
+    for entry in std::fs::read_dir(programs.join("valid")).unwrap() {
+        let path = entry.unwrap().path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("GoodMut") || !name.ends_with(".java") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let target = valid_dir.join(name);
+        std::fs::write(&target, &text).unwrap();
+        valid_files.push((name.to_owned(), target, text));
+    }
+    assert!(invalid_files.len() >= 15, "{}", invalid_files.len());
+    assert!(valid_files.len() >= 13, "{}", valid_files.len());
+
+    let mut client = Client::start();
+    client.initialize(&root);
+    let expected: &[(&str, &str)] = &[
+        ("MutLambdaBlockVoidZero.java", "unexpected-return-value"),
+        ("MutLambdaBlockVoidTwo.java", "unexpected-return-value"),
+        ("MutLambdaValueNoReturn.java", "missing-return-value"),
+        ("MutLambdaCallWrongReturn.java", "lambda-return"),
+        ("MutLambdaCastableReturn.java", "lambda-return"),
+        ("MutLambdaGenericAfterInference.java", "incompatible-types"),
+        ("MutMethodRefGenericConstructor.java", "invalid-method-ref"),
+        ("MutTryWithoutCatch.java", "try-without-catch"),
+        ("MutOverrideMissing.java", "override-invalid"),
+        ("MutNotStatement.java", "not-a-statement"),
+        ("MutUnresolvedTypeAfterImport.java", "unresolved-type"),
+        ("MutUnresolvedClassLiteral.java", "unresolved-type"),
+        ("MutUnresolvedQualifiedType.java", "unresolved-type"),
+        ("MutEnhancedForGeneric.java", "incompatible-types"),
+        ("MutCastGenericAssignment.java", "incompatible-types"),
+        ("MutSwapArgsWithLambda.java", "no-suitable-method"),
+    ];
+    for (name, target, text) in &invalid_files {
+        let uri = file_uri(target);
+        let diagnostics = client.open(&uri, text);
+        let errors: Vec<&Value> = diagnostics
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["severity"] == 1)
+            .collect();
+        assert!(!errors.is_empty(), "no error for {name}: {diagnostics}");
+        if let Some((_, code)) = expected.iter().find(|(file, _)| file == name) {
+            assert!(
+                errors.iter().any(|item| item["code"] == *code
+                    || item["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains(code))),
+                "missing {code} for {name}: {diagnostics}"
+            );
+        }
+        client.close_document(&uri);
+    }
+    for (name, target, text) in &valid_files {
+        let uri = file_uri(target);
+        let diagnostics = client.open(&uri, text);
+        let errors: Vec<&Value> = diagnostics
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["severity"] == 1)
+            .collect();
+        assert!(errors.is_empty(), "false errors for {name}: {diagnostics}");
+        client.close_document(&uri);
+    }
+    client.shutdown();
+}
+
+#[test]
+fn quickfixes_for_new_lambda_and_unresolved_type_errors() {
+    let root = project_dir("mutation-quickfixes");
+    let lambda_text = "import java.util.function.*; class MutLambdaCastableReturn { Function<Object, String> f = o -> o; }\n";
+    let lambda_path = root.join("MutLambdaCastableReturn.java");
+    std::fs::write(&lambda_path, lambda_text).unwrap();
+    let lambda_uri = file_uri(&lambda_path);
+    let unresolved_text = "import java.util.ArrayList; class MutUnresolvedTypeAfterImport { ArrayList<String> ok; List<String> missing; }\n";
+    let unresolved_path = root.join("MutUnresolvedTypeAfterImport.java");
+    std::fs::write(&unresolved_path, unresolved_text).unwrap();
+    let unresolved_uri = file_uri(&unresolved_path);
+
+    let mut client = Client::start();
+    client.initialize(&root);
+    let diagnostics = client.open(&lambda_uri, lambda_text);
+    let lambda_error = diagnostics
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["code"] == "lambda-return")
+        .cloned()
+        .unwrap_or_else(|| panic!("no lambda-return diagnostic: {diagnostics}"));
+    let actions = client.request(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": {"uri": lambda_uri},
+            "range": lambda_error["range"],
+            "context": {"diagnostics": [lambda_error], "only": ["quickfix"]}
+        }),
+    );
+    assert!(
+        actions
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|action| action["title"] == "Cast to 'String'"),
+        "missing lambda cast quickfix: {actions}"
+    );
+    client.close_document(&lambda_uri);
+
+    let diagnostics = client.open(&unresolved_uri, unresolved_text);
+    let type_error = diagnostics
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["code"] == "unresolved-type")
+        .cloned()
+        .unwrap_or_else(|| panic!("no unresolved-type diagnostic: {diagnostics}"));
+    let actions = client.request(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": {"uri": unresolved_uri},
+            "range": type_error["range"],
+            "context": {"diagnostics": [type_error], "only": ["quickfix"]}
+        }),
+    );
+    assert!(
+        actions
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|action| { action["title"] == "Add import 'java.util.List'" }),
+        "missing add import quickfix: {actions}"
+    );
+    client.close_document(&unresolved_uri);
+    client.shutdown();
+}

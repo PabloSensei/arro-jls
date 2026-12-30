@@ -55,21 +55,14 @@ pub fn analyze(
             });
         }
     }
-    // Any wildcard import can supply a type from a package we do not index
-    // completely; skip unresolved-type diagnostics to avoid false positives.
-    if model.import_decls.iter().any(|import| import.is_wildcard) {
+    // Any package wildcard import can supply a type from a package we do not
+    // index completely; skip unresolved-type diagnostics to avoid false positives.
+    if model
+        .import_decls
+        .iter()
+        .any(|import| import.is_wildcard && !import.is_static)
+    {
         return issues;
-    }
-    let mut type_params: HashSet<&str> = HashSet::new();
-    for ty in &model.types {
-        for param in &ty.type_params {
-            type_params.insert(param.as_str());
-        }
-        for member in &ty.members {
-            for param in &member.type_params {
-                type_params.insert(param.as_str());
-            }
-        }
     }
     let local_types: HashSet<&str> = model
         .types
@@ -82,60 +75,75 @@ pub fn analyze(
         if !seen_refs.insert((site.start, site.end, site.name.as_str())) {
             continue;
         }
-        // Qualified paths are conservatively skipped: a leading segment can
-        // name either a package or an enclosing type.
-        if site.full_path.contains('.') {
-            continue;
-        }
         let name = site.name.as_str();
         if name.is_empty()
             || matches!(name, "var" | "void")
             || (model.has_lombok && name == "val")
-            || type_params.contains(name)
-            || local_types.contains(name)
             || followed_by_method_reference(tokens, site.start)
+            || preceded_by_qualified_new(text, tokens, site.start)
         {
             continue;
         }
-        let explicit_import = model
-            .import_decls
-            .iter()
-            .find(|import| !import.is_wildcard && !import.is_static && import.simple_name == name);
+        // A qualified path can start with a package or an enclosing type.
+        // Check the leading type name for qualified type references.
+        let (check_name, qualified) = if site.full_path.contains('.') {
+            let leading = site.full_path.split('.').next().unwrap_or(name);
+            if leading
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase())
+            {
+                continue;
+            }
+            (leading, true)
+        } else {
+            (name, false)
+        };
+        if visible_type_param_at(model, tokens, text, site.start, check_name)
+            || local_types.contains(check_name)
+            || model.resolve_local(check_name, site.start).is_some()
+        {
+            continue;
+        }
+        let explicit_import = model.import_decls.iter().find(|import| {
+            !import.is_wildcard && !import.is_static && import.simple_name == check_name
+        });
         if explicit_import.is_some() {
             // Resolved imports cover the name; unresolved imports already have
             // their own diagnostic on the import statement.
             continue;
         }
-        let static_import = model
-            .import_decls
-            .iter()
-            .any(|import| !import.is_wildcard && import.is_static && import.simple_name == name);
+        let static_import = model.import_decls.iter().any(|import| {
+            !import.is_wildcard && import.is_static && import.simple_name == check_name
+        });
         if static_import {
             continue;
         }
-        // A misparsed cast or a local name is not a type reference.
-        if model.resolve_local(name, site.start).is_some() {
-            continue;
-        }
-        if index.find_fqn(&format!("java.lang.{name}")).is_some()
-            || semantic::has_type_fqn(&format!("java.lang.{name}"))
+        if index.find_fqn(&format!("java.lang.{check_name}")).is_some()
+            || semantic::has_type_fqn(&format!("java.lang.{check_name}"))
         {
             continue;
         }
         let fqn = if model.package.is_empty() {
-            name.to_owned()
+            check_name.to_owned()
         } else {
-            format!("{}.{}", model.package, name)
+            format!("{}.{}", model.package, check_name)
         };
         if semantic::has_type_fqn(&fqn) || index.find_fqn(&fqn).is_some() {
             continue;
         }
-        if may_inherit_nested_types(model, site.start) || semantic::nested_type_exists(name) {
+        if qualified && simple_type_in_scope(model, index, tokens, text, site.start, check_name) {
+            continue;
+        }
+        if nested_type_visible(model, site.start, check_name) {
+            continue;
+        }
+        if wildcard_import_provides_type(model, index, check_name) {
             continue;
         }
         if crate::project::type_may_be_generated(
             &model.package,
-            name,
+            check_name,
             crate::project::text_has_generator_annotation(text),
         ) {
             continue;
@@ -143,9 +151,9 @@ pub fn analyze(
         issues.push(UnresolvedIssue {
             start: site.start,
             end: site.end,
-            message: format!("cannot find symbol: class {name}"),
+            message: format!("cannot find symbol: class {check_name}"),
             code: "unresolved-type",
-            name: name.to_owned(),
+            name: check_name.to_owned(),
         });
     }
     // Unqualified method calls in closed local hierarchies (skipped when any
@@ -158,7 +166,8 @@ pub fn analyze(
             continue;
         }
         if has_static_import(model, &call.name)
-            || member_resolution(model, call.name_start, &call.name)
+            || static_wildcard_provides_member(model, index, &call.name)
+            || member_resolution(model, index, call.name_start, &call.name)
         {
             continue;
         }
@@ -191,13 +200,11 @@ pub fn analyze(
             ) {
                 continue;
             }
-            if ident_followed_by_dot(tokens, site.start) {
-                continue;
-            }
             if model.resolve_local(&site.name, site.start).is_some()
                 || model.find_type(&site.name).is_some()
                 || has_static_import(model, &site.name)
-                || member_resolution(model, site.start, &site.name)
+                || static_wildcard_provides_member(model, index, &site.name)
+                || member_resolution(model, index, site.start, &site.name)
                 || index
                     .find_fqn(&format!("java.lang.{}", site.name))
                     .is_some()
@@ -208,6 +215,20 @@ pub fn analyze(
             if model.import_decls.iter().any(|import| {
                 !import.is_static && !import.is_wildcard && import.simple_name == site.name
             }) {
+                continue;
+            }
+            if !visible_type_param_at(model, tokens, text, site.start, &site.name)
+                && simple_type_in_scope(model, index, tokens, text, site.start, &site.name)
+            {
+                continue;
+            }
+            if ident_followed_by_dot(tokens, site.start)
+                && site
+                    .name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_lowercase())
+            {
                 continue;
             }
             issues.push(UnresolvedIssue {
@@ -484,6 +505,20 @@ fn ident_followed_by_dot(tokens: &[Token], start: usize) -> bool {
         .is_some_and(|token| token.kind == TokKind::Dot)
 }
 
+fn preceded_by_qualified_new(text: &str, tokens: &[Token], start: usize) -> bool {
+    let Ok(index) = tokens.binary_search_by_key(&start, |token| token.start) else {
+        return false;
+    };
+    if index < 2 {
+        return false;
+    }
+    let keyword = tokens[index - 1];
+    let dot = tokens[index - 2];
+    keyword.kind == TokKind::Ident
+        && &text[keyword.start..keyword.end] == "new"
+        && dot.kind == TokKind::Dot
+}
+
 fn preceded_by_dot(tokens: &[Token], start: usize) -> bool {
     let Ok(index) = tokens.binary_search_by_key(&start, |token| token.start) else {
         return false;
@@ -516,16 +551,563 @@ fn has_static_import(model: &SemanticModel, name: &str) -> bool {
         .any(|import| import.is_static && !import.is_wildcard && import.simple_name == name)
 }
 
-/// Returns true when `name` resolves to a member of an enclosing closed-world
-/// type, or when any enclosing type is open-world (so absence is unknown).
-fn member_resolution(model: &SemanticModel, offset: usize, name: &str) -> bool {
-    let mut any_type = false;
-    for ty in model
+fn visible_type_param_at(
+    model: &SemanticModel,
+    tokens: &[Token],
+    _text: &str,
+    offset: usize,
+    name: &str,
+) -> bool {
+    for ty in &model.types {
+        if ty.name.starts_with('<') || ty.span_start > offset || offset > ty.span_end {
+            continue;
+        }
+        if ty
+            .type_params
+            .iter()
+            .any(|param| param.split_whitespace().next() == Some(name))
+        {
+            return true;
+        }
+        for member in &ty.members {
+            if member.type_params.is_empty() {
+                continue;
+            }
+            let Some((start, end)) = member_decl_range(member, tokens) else {
+                continue;
+            };
+            if start <= offset
+                && offset <= end
+                && member
+                    .type_params
+                    .iter()
+                    .any(|param| param.split_whitespace().next() == Some(name))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn member_decl_range(
+    member: &crate::model::MemberType,
+    tokens: &[Token],
+) -> Option<(usize, usize)> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let idx = tokens.partition_point(|token| token.start < member.name_start);
+    if idx >= tokens.len() {
+        return None;
+    }
+    let mut start_idx = idx;
+    while start_idx > 0 {
+        match tokens[start_idx - 1].kind {
+            TokKind::LBrace | TokKind::RBrace | TokKind::Semicolon => break,
+            _ => start_idx -= 1,
+        }
+    }
+    let start = tokens[start_idx].start;
+    let mut depth = 0i32;
+    let mut k = idx;
+    while k < tokens.len() {
+        match tokens[k].kind {
+            TokKind::LParen => depth += 1,
+            TokKind::RParen => depth -= 1,
+            TokKind::LBrace if depth <= 0 => {
+                let mut braces = 0i32;
+                let mut j = k;
+                while j < tokens.len() {
+                    match tokens[j].kind {
+                        TokKind::LBrace => braces += 1,
+                        TokKind::RBrace => {
+                            braces -= 1;
+                            if braces == 0 {
+                                return Some((start, tokens[j].end));
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                return Some((start, tokens[tokens.len() - 1].end));
+            }
+            TokKind::Semicolon if depth <= 0 => {
+                return Some((start, tokens[k].end));
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    Some((start, tokens[tokens.len() - 1].end))
+}
+
+fn wildcard_import_provides_type(model: &SemanticModel, index: &BuiltinIndex, name: &str) -> bool {
+    for import in &model.import_decls {
+        if !import.is_wildcard {
+            continue;
+        }
+        let Some(prefix) = import.path.strip_suffix(".*") else {
+            continue;
+        };
+        if import.is_static {
+            let owner_known = index.find_fqn(prefix).is_some()
+                || semantic::resolve_fqn_type(prefix).is_some()
+                || crate::foreign::has_type_fqn(prefix);
+            if !owner_known {
+                return true;
+            }
+            if crate::foreign::has_type_fqn(prefix) {
+                return true;
+            }
+            if hierarchy_contains_owner(index, prefix, name, true) {
+                return true;
+            }
+        } else {
+            let candidate = format!("{prefix}.{name}");
+            if index.find_fqn(&candidate).is_some()
+                || semantic::has_type_fqn(&candidate)
+                || crate::foreign::has_type_fqn(&candidate)
+            {
+                return true;
+            }
+            if !index.package_exists(prefix) && !semantic::package_exists(prefix) {
+                // The wildcard package itself is not indexed; stay silent.
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn static_wildcard_provides_member(
+    model: &SemanticModel,
+    index: &BuiltinIndex,
+    name: &str,
+) -> bool {
+    for import in &model.import_decls {
+        if !(import.is_wildcard && import.is_static) {
+            continue;
+        }
+        let Some(owner) = import.path.strip_suffix(".*") else {
+            continue;
+        };
+        let owner_known = index.find_fqn(owner).is_some()
+            || semantic::resolve_fqn_type(owner).is_some()
+            || crate::foreign::has_type_fqn(owner);
+        if !owner_known || crate::foreign::has_type_fqn(owner) {
+            return true;
+        }
+        if hierarchy_contains_owner(index, owner, name, false) {
+            return true;
+        }
+    }
+    false
+}
+
+fn simple_type_in_scope(
+    model: &SemanticModel,
+    index: &BuiltinIndex,
+    tokens: &[Token],
+    text: &str,
+    offset: usize,
+    name: &str,
+) -> bool {
+    if model.find_type(name).is_some()
+        || visible_type_param_at(model, tokens, text, offset, name)
+        || nested_type_visible(model, offset, name)
+    {
+        return true;
+    }
+    if model.import_decls.iter().any(|import| {
+        !import.is_wildcard
+            && import.simple_name == name
+            && (!import.is_static || import.simple_name == name)
+    }) {
+        return true;
+    }
+    if index.find_fqn(&format!("java.lang.{name}")).is_some()
+        || semantic::has_type_fqn(&format!("java.lang.{name}"))
+    {
+        return true;
+    }
+    let fqn = if model.package.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{}.{}", model.package, name)
+    };
+    if semantic::has_type_fqn(&fqn) || index.find_fqn(&fqn).is_some() {
+        return true;
+    }
+    wildcard_import_provides_type(model, index, name)
+}
+
+#[derive(Clone)]
+enum HierarchyWork {
+    Current(usize),
+    Workspace(std::sync::Arc<SemanticModel>, usize),
+    External(String, std::sync::Arc<crate::builtins::BuiltinType>),
+}
+
+fn hierarchy_simple(name: &str) -> &str {
+    let name = name.rsplit('.').next().unwrap_or(name);
+    name.rsplit('$').next().unwrap_or(name)
+}
+
+fn hierarchy_base_name(display: &str) -> &str {
+    let trimmed = display.trim();
+    let head = trimmed.split('<').next().unwrap_or(trimmed).trim();
+    let head = head.split_whitespace().last().unwrap_or(head);
+    head.trim_end_matches("[]").trim_end_matches("...").trim()
+}
+
+fn hierarchy_local_type_index(
+    context: &SemanticModel,
+    name: &str,
+    scope_offset: usize,
+) -> Option<usize> {
+    if let Some((outer, inner)) = name.rsplit_once('.') {
+        let outer_index = hierarchy_local_type_index(context, outer, scope_offset)?;
+        let outer_ty = context.types.get(outer_index)?;
+        let mut best: Option<(usize, usize)> = None;
+        for (type_index, ty) in context.types.iter().enumerate() {
+            if ty.name.starts_with('<')
+                || hierarchy_simple(&ty.name) != inner
+                || !(ty.span_start >= outer_ty.span_start
+                    && ty.span_end <= outer_ty.span_end
+                    && (ty.span_start > outer_ty.span_start || ty.span_end < outer_ty.span_end))
+            {
+                continue;
+            }
+            let intermediate = context.types.iter().enumerate().any(|(index, mid)| {
+                index != type_index
+                    && index != outer_index
+                    && !mid.name.starts_with('<')
+                    && mid.span_start <= ty.span_start
+                    && ty.span_end <= mid.span_end
+                    && outer_ty.span_start <= mid.span_start
+                    && mid.span_end <= outer_ty.span_end
+                    && (mid.span_start > outer_ty.span_start || mid.span_end < outer_ty.span_end)
+                    && (mid.span_start < ty.span_start || ty.span_end < mid.span_end)
+            });
+            if !intermediate {
+                let span = ty.span_end.saturating_sub(ty.span_start);
+                if best.is_none_or(|(_, best_span)| span < best_span) {
+                    best = Some((type_index, span));
+                }
+            }
+        }
+        return best.map(|(index, _)| index);
+    }
+    let found = context.find_type_at(name, scope_offset)?;
+    context
         .types
         .iter()
-        .filter(|ty| ty.span_start <= offset && offset <= ty.span_end)
+        .position(|candidate| std::ptr::eq(candidate, found))
+}
+
+fn hierarchy_external_name(
+    index: &BuiltinIndex,
+    package: &str,
+    imports: &[ImportInfo],
+    name: &str,
+) -> Option<(String, std::sync::Arc<crate::builtins::BuiltinType>)> {
+    if name.contains('.') {
+        if let Some(found) = index.find_fqn(name) {
+            return Some((name.to_owned(), found));
+        }
+        let java_lang = format!("java.lang.{name}");
+        if let Some(found) = index.find_fqn(&java_lang) {
+            return Some((java_lang, found));
+        }
+        if let Some((first, rest)) = name.split_once('.') {
+            for import in imports {
+                if !import.is_wildcard && !import.is_static && import.simple_name == first {
+                    let candidate = format!("{}.{}", import.path, rest);
+                    if let Some(found) = index.find_fqn(&candidate) {
+                        return Some((candidate, found));
+                    }
+                }
+            }
+            if !package.is_empty() {
+                let candidate = format!("{package}.{name}");
+                if let Some(found) = index.find_fqn(&candidate) {
+                    return Some((candidate, found));
+                }
+            }
+        }
+        return None;
+    }
+    let java_lang = format!("java.lang.{name}");
+    if let Some(found) = index.find_fqn(&java_lang) {
+        return Some((java_lang, found));
+    }
+    if !package.is_empty() {
+        let candidate = format!("{package}.{name}");
+        if let Some(found) = index.find_fqn(&candidate) {
+            return Some((candidate, found));
+        }
+    }
+    for import in imports {
+        if !import.is_wildcard
+            && !import.is_static
+            && import.simple_name == name
+            && let Some(found) = index.find_fqn(&import.path)
+        {
+            return Some((import.path.clone(), found));
+        }
+    }
+    for import in imports {
+        if import.is_wildcard
+            && !import.is_static
+            && let Some(prefix) = import.path.strip_suffix(".*")
+        {
+            let candidate = format!("{prefix}.{name}");
+            if let Some(found) = index.find_fqn(&candidate) {
+                return Some((candidate, found));
+            }
+        }
+    }
+    None
+}
+
+fn hierarchy_resolve_super(
+    index: &BuiltinIndex,
+    context: &SemanticModel,
+    owner: Option<&std::sync::Arc<SemanticModel>>,
+    name: &str,
+    scope_offset: usize,
+) -> Option<HierarchyWork> {
+    if let Some(type_index) = hierarchy_local_type_index(context, name, scope_offset) {
+        return Some(match owner {
+            Some(arc) => HierarchyWork::Workspace(arc.clone(), type_index),
+            None => HierarchyWork::Current(type_index),
+        });
+    }
+    if let Some((_, workspace, type_index, _)) =
+        semantic::resolve_type_in_scope(&context.package, &context.import_decls, name)
     {
-        any_type = true;
+        return Some(HierarchyWork::Workspace(workspace, type_index));
+    }
+    if crate::foreign::resolve_type_in_scope(&context.package, &context.import_decls, name)
+        .is_some()
+    {
+        return None;
+    }
+    hierarchy_external_name(index, &context.package, &context.import_decls, name)
+        .map(|(fqn, ty)| HierarchyWork::External(fqn, ty))
+}
+
+fn hierarchy_external_nested_exists(index: &BuiltinIndex, owner_fqn: &str, name: &str) -> bool {
+    index.find_fqn(&format!("{owner_fqn}.{name}")).is_some()
+        || index.find_fqn(&format!("{owner_fqn}${name}")).is_some()
+}
+
+fn hierarchy_external_super(
+    index: &BuiltinIndex,
+    owner_fqn: &str,
+    ty: &crate::builtins::BuiltinType,
+    name: &str,
+) -> Option<HierarchyWork> {
+    let mut candidates = Vec::new();
+    if name.contains('.') {
+        candidates.push(name.to_owned());
+    } else {
+        if !ty.package.is_empty() {
+            candidates.push(format!("{}.{}", ty.package, name));
+        }
+        candidates.push(format!("java.lang.{name}"));
+        if let Some((prefix, _)) = owner_fqn.rsplit_once('$') {
+            candidates.push(format!("{prefix}.{name}"));
+        }
+        candidates.push(name.to_owned());
+    }
+    for candidate in candidates {
+        if let Some(found) = index.find_fqn(&candidate) {
+            return Some(HierarchyWork::External(candidate, found));
+        }
+    }
+    None
+}
+
+fn hierarchy_external_supertypes(ty: &crate::builtins::BuiltinType) -> Vec<String> {
+    let mut supertypes = ty.supertypes_qualified.clone();
+    if supertypes.is_empty() {
+        supertypes = ty.supertypes.clone();
+    }
+    if supertypes.is_empty() && ty.name != "Object" {
+        supertypes.push("java.lang.Object".to_owned());
+    }
+    supertypes
+}
+
+/// Looks a member (or nested type) up along the full ancestor chain of a type
+/// named by FQN. Returns true when found or when the chain is not fully known.
+fn hierarchy_contains_owner(
+    index: &BuiltinIndex,
+    owner_fqn: &str,
+    name: &str,
+    want_type: bool,
+) -> bool {
+    let seed = if let Some((_, model, type_index)) = semantic::resolve_fqn_type(owner_fqn) {
+        HierarchyWork::Workspace(model, type_index)
+    } else if let Some(ty) = index.find_fqn(owner_fqn) {
+        HierarchyWork::External(owner_fqn.to_owned(), ty)
+    } else {
+        return true;
+    };
+    let mut queue = vec![seed];
+    let mut visited_models: HashSet<(usize, usize, usize)> = HashSet::new();
+    let mut visited_external: HashSet<String> = HashSet::new();
+    let mut found = false;
+    let mut unknown = false;
+    while let Some(work) = queue.pop() {
+        match work {
+            HierarchyWork::Current(_) => {}
+            HierarchyWork::Workspace(model, type_index) => {
+                let ty = &model.types[type_index];
+                let key = (
+                    std::sync::Arc::as_ptr(&model) as usize,
+                    ty.span_start,
+                    ty.span_end,
+                );
+                if !visited_models.insert(key) {
+                    continue;
+                }
+                if want_type {
+                    if model.types.iter().any(|other| {
+                        !other.name.starts_with('<')
+                            && hierarchy_simple(&other.name) == name
+                            && other.span_start >= ty.span_start
+                            && other.span_end <= ty.span_end
+                            && (other.span_start > ty.span_start || other.span_end < ty.span_end)
+                    }) {
+                        found = true;
+                        break;
+                    }
+                } else if ty.members.iter().any(|member| member.name == name) {
+                    found = true;
+                    break;
+                }
+                let mut supertypes = ty.supertypes_full.clone();
+                for supertype in &ty.supertypes {
+                    if !supertypes.iter().any(|existing| existing == supertype) {
+                        supertypes.push(supertype.clone());
+                    }
+                }
+                for supertype in supertypes {
+                    let base = hierarchy_base_name(&supertype);
+                    if base.is_empty() || base == name {
+                        continue;
+                    }
+                    match hierarchy_resolve_super(index, &model, Some(&model), base, ty.span_start)
+                    {
+                        Some(next) => queue.push(next),
+                        None => unknown = true,
+                    }
+                }
+            }
+            HierarchyWork::External(fqn, ty) => {
+                if !visited_external.insert(fqn.clone()) {
+                    continue;
+                }
+                if want_type {
+                    if hierarchy_external_nested_exists(index, &fqn, name) {
+                        found = true;
+                        break;
+                    }
+                } else if index
+                    .all_members_of_loaded(&ty)
+                    .iter()
+                    .any(|member| member.name == name)
+                {
+                    found = true;
+                    break;
+                }
+                for supertype in hierarchy_external_supertypes(&ty) {
+                    let base = hierarchy_base_name(&supertype);
+                    if base.is_empty() || base == name {
+                        continue;
+                    }
+                    match hierarchy_external_super(index, &fqn, &ty, base) {
+                        Some(next) => queue.push(next),
+                        None => unknown = true,
+                    }
+                }
+            }
+        }
+    }
+    found || unknown
+}
+
+fn member_resolution(
+    model: &SemanticModel,
+    index: &BuiltinIndex,
+    offset: usize,
+    name: &str,
+) -> bool {
+    let mut queue: Vec<HierarchyWork> = Vec::new();
+    for (type_index, ty) in model.types.iter().enumerate() {
+        if ty.span_start <= offset && offset <= ty.span_end && !ty.name.starts_with('<') {
+            queue.push(HierarchyWork::Current(type_index));
+        }
+    }
+    if queue.is_empty() || is_object_member(name) {
+        return true;
+    }
+    let mut visited: HashSet<(usize, usize, usize)> = HashSet::new();
+    let mut visited_external: HashSet<String> = HashSet::new();
+    let mut found = false;
+    let mut unknown = false;
+    while let Some(work) = queue.pop() {
+        let (context, type_index, owner): (
+            &SemanticModel,
+            usize,
+            Option<std::sync::Arc<SemanticModel>>,
+        ) = match &work {
+            HierarchyWork::Current(type_index) => (model, *type_index, None),
+            HierarchyWork::Workspace(arc, type_index) => {
+                (arc.as_ref(), *type_index, Some(arc.clone()))
+            }
+            HierarchyWork::External(fqn, ty) => {
+                if !visited_external.insert(fqn.clone()) {
+                    continue;
+                }
+                if index
+                    .all_members_of_loaded(ty)
+                    .iter()
+                    .any(|member| member.name == name)
+                {
+                    found = true;
+                    break;
+                }
+                if hierarchy_external_nested_exists(index, fqn, name) {
+                    found = true;
+                    break;
+                }
+                for supertype in hierarchy_external_supertypes(ty) {
+                    let base = hierarchy_base_name(&supertype);
+                    if base.is_empty() {
+                        continue;
+                    }
+                    match hierarchy_external_super(index, fqn, ty, base) {
+                        Some(next) => queue.push(next),
+                        None => unknown = true,
+                    }
+                }
+                continue;
+            }
+        };
+        let ty = &context.types[type_index];
+        let key = (
+            context as *const SemanticModel as usize,
+            ty.span_start,
+            ty.span_end,
+        );
+        if !visited.insert(key) {
+            continue;
+        }
         if ty
             .supertypes_full
             .iter()
@@ -535,15 +1117,75 @@ fn member_resolution(model: &SemanticModel, offset: usize, name: &str) -> bool {
                 .iter()
                 .any(|supertype| supertype.contains('.'))
         {
-            return true;
+            unknown = true;
+            continue;
         }
-        match model.closed_world_has_member_at(&ty.name, offset, name) {
-            Some(true) => return true,
-            Some(false) => {}
-            None => return true,
+        if ty.members.iter().any(|member| member.name == name) {
+            found = true;
+            break;
+        }
+        if matches!(ty.kind, crate::java::SymbolKind::Enum) && matches!(name, "values" | "valueOf")
+        {
+            found = true;
+            break;
+        }
+        if context.types.iter().any(|other| {
+            !other.name.starts_with('<')
+                && hierarchy_simple(&other.name) == name
+                && other.span_start >= ty.span_start
+                && other.span_end <= ty.span_end
+                && (other.span_start > ty.span_start || other.span_end < ty.span_end)
+        }) {
+            found = true;
+            break;
+        }
+        let mut supertypes: Vec<String> = ty.supertypes_full.clone();
+        for supertype in &ty.supertypes {
+            if !supertypes.iter().any(|existing| existing == supertype) {
+                supertypes.push(supertype.clone());
+            }
+        }
+        let has_object = supertypes
+            .iter()
+            .any(|supertype| hierarchy_base_name(supertype) == "java.lang.Object");
+        for supertype in supertypes {
+            let base = hierarchy_base_name(&supertype);
+            if base.is_empty() {
+                continue;
+            }
+            match hierarchy_resolve_super(index, context, owner.as_ref(), base, ty.span_start) {
+                Some(next) => queue.push(next),
+                None => unknown = true,
+            }
+        }
+        if !has_object
+            && let Some(next) = hierarchy_resolve_super(
+                index,
+                context,
+                owner.as_ref(),
+                "java.lang.Object",
+                ty.span_start,
+            )
+        {
+            queue.push(next);
         }
     }
-    !any_type
+    found || unknown
+}
+
+fn is_object_member(name: &str) -> bool {
+    matches!(
+        name,
+        "equals"
+            | "hashCode"
+            | "toString"
+            | "getClass"
+            | "notify"
+            | "notifyAll"
+            | "wait"
+            | "clone"
+            | "finalize"
+    )
 }
 
 fn import_exists(index: &BuiltinIndex, import: &ImportInfo) -> bool {
@@ -603,64 +1245,91 @@ fn import_exists(index: &BuiltinIndex, import: &ImportInfo) -> bool {
 }
 
 /// A simple type name can be a member type inherited from a superclass or
-/// superinterface (`Entry` inside a class implementing `Map`, for one). When a
-/// hierarchy reaches a type whose nested types are not indexed, stay silent.
-fn may_inherit_nested_types(model: &SemanticModel, offset: usize) -> bool {
-    let index = builtins();
-    let mut stack: Vec<String> = Vec::new();
-    for ty in &model.types {
+/// superinterface (`Entry` inside a class implementing `Map`, for one). Walk
+/// the actual ancestor chain and look for that member type; only an ancestor
+/// whose nested types cannot be inspected keeps the answer conservative.
+fn nested_type_visible(model: &SemanticModel, offset: usize, searched: &str) -> bool {
+    let mut queue: Vec<HierarchyWork> = Vec::new();
+    for (type_index, ty) in model.types.iter().enumerate() {
         if ty.span_start <= offset && offset <= ty.span_end && !ty.name.starts_with('<') {
-            if ty
-                .supertypes_full
-                .iter()
-                .any(|full| crate::model::qualified_nested_supertype(full))
-            {
-                return true;
-            }
-            stack.extend(ty.supertypes.clone());
+            queue.push(HierarchyWork::Current(type_index));
         }
     }
-    let mut seen = HashSet::new();
-    while let Some(name) = stack.pop() {
-        if !seen.insert(name.clone()) {
-            continue;
-        }
-        if let Some(local) = model.find_type(&name) {
-            if local
-                .supertypes_full
-                .iter()
-                .any(|full| crate::model::qualified_nested_supertype(full))
-            {
-                return true;
+    let mut visited: HashSet<(usize, usize, usize)> = HashSet::new();
+    let mut visited_external: HashSet<String> = HashSet::new();
+    let mut found = false;
+    let mut unknown = false;
+    while let Some(work) = queue.pop() {
+        let (context, type_index, owner): (
+            &SemanticModel,
+            usize,
+            Option<std::sync::Arc<SemanticModel>>,
+        ) = match &work {
+            HierarchyWork::Current(type_index) => (model, *type_index, None),
+            HierarchyWork::Workspace(arc, type_index) => {
+                (arc.as_ref(), *type_index, Some(arc.clone()))
             }
-            stack.extend(local.supertypes.clone());
-            continue;
-        }
-        if let Some((simple, full)) = semantic::supertypes_for_model(model, &name) {
-            if full
-                .iter()
-                .any(|supertype| crate::model::qualified_nested_supertype(supertype))
-            {
-                return true;
+            HierarchyWork::External(fqn, ty) => {
+                if !visited_external.insert(fqn.clone()) {
+                    continue;
+                }
+                if hierarchy_external_nested_exists(builtins(), fqn, searched) {
+                    found = true;
+                    break;
+                }
+                for supertype in hierarchy_external_supertypes(ty) {
+                    let base = hierarchy_base_name(&supertype);
+                    if base.is_empty() || base == searched {
+                        continue;
+                    }
+                    match hierarchy_external_super(builtins(), fqn, ty, base) {
+                        Some(next) => queue.push(next),
+                        None => unknown = true,
+                    }
+                }
+                continue;
             }
-            stack.extend(simple);
+        };
+        let ty = &context.types[type_index];
+        let key = (
+            context as *const SemanticModel as usize,
+            ty.span_start,
+            ty.span_end,
+        );
+        if !visited.insert(key) {
             continue;
         }
-        if crate::foreign::resolve_type_in_scope(&model.package, &model.import_decls, &name)
-            .is_some()
-            || crate::foreign::has_type_fqn(&name)
-        {
-            // A foreign source type is opaque; nested types may be inherited.
-            return true;
+        if context.types.iter().any(|other| {
+            !other.name.starts_with('<')
+                && hierarchy_simple(&other.name) == searched
+                && other.span_start >= ty.span_start
+                && other.span_end <= ty.span_end
+                && (other.span_start > ty.span_start || other.span_end < ty.span_end)
+        }) {
+            found = true;
+            break;
         }
-        if index.find_type(&name).is_some() {
-            return true;
+        let mut supertypes: Vec<String> = ty.supertypes_full.clone();
+        for supertype in &ty.supertypes {
+            if !supertypes.iter().any(|existing| existing == supertype) {
+                supertypes.push(supertype.clone());
+            }
+        }
+        for supertype in supertypes {
+            let base = hierarchy_base_name(&supertype);
+            if base.is_empty() || base == searched {
+                continue;
+            }
+            match hierarchy_resolve_super(builtins(), context, owner.as_ref(), base, ty.span_start)
+            {
+                Some(next) => queue.push(next),
+                None => unknown = true,
+            }
         }
     }
-    false
+    found || unknown
 }
 
-/// `name::method`: the identifier before `::` is an expression, not a type.
 fn followed_by_method_reference(tokens: &[Token], start: usize) -> bool {
     let Ok(index) = tokens.binary_search_by_key(&start, |token| token.start) else {
         return false;

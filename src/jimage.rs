@@ -222,6 +222,12 @@ impl JImage {
         self.entries.keys().map(String::as_str)
     }
 
+    pub fn sorted_class_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.entries.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+    }
+
     pub fn class_module(&self, internal_path: &str) -> Option<&str> {
         self.entries
             .get(internal_path)

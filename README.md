@@ -50,7 +50,7 @@
 
 ## Why arro-jls
 
-- **No JVM.** One executable of about 5 MB. It reads `.class` files, jars and the JDK image itself, so nothing has to warm up.
+- **No JVM.** One executable of about 9 MB. It reads `.class` files, jars and the JDK image itself, so nothing has to warm up.
 - **Light.** About 50 MB of memory on a generated project of 100,000 lines, where Eclipse JDT LS takes about 890 MB.
 - **Quick.** Hover, go to definition and completion usually answer within a few milliseconds, and diagnostics follow as you type.
 - **Safe with code you just cloned.** It never runs a build script, a Maven or Gradle wrapper or an annotation processor, starts no other process and never goes online. Only the debugger opens a connection, to the program you debug.
@@ -117,31 +117,32 @@ The same code goes through javac and arro-jls, and the answers are compared.
 |---|---:|---:|---:|---:|
 | [Spring PetClinic](https://github.com/spring-projects/spring-petclinic) | 50 | **0** | 97.4% | 97.7% |
 | [DGS Framework](https://github.com/Netflix/dgs-framework) | 126 | **0** | 92.8% | 98.2% |
-| [Apollo](https://github.com/apolloconfig/apollo) | 886 | **0** | 98.9% | 96.5% |
-| [Guava](https://github.com/google/guava) | 1,618 | **0** | 98.3% | 97.8% |
+| [Apollo](https://github.com/apolloconfig/apollo) | 886 | **0** | 98.9% | 97.1% |
+| [Guava](https://github.com/google/guava) | 1,618 | **0** | 98.3% | 98.3% |
 
 - Every file was checked for errors; types and completion were compared at sampled places in each file.
 - All 15,066 source files of JDK 25 also open without a single error.
 - 265 refactorings on small projects were applied and compiled with javac: no errors, and the programs that run print the same as before.
 - 230 debugger expressions were compared with java-debug: the values agree in all that java-debug can evaluate, except one cast that it returns as empty.
-- From 83 small programs with one mistake each, set aside during development, arro-jls finds the mistake in 76 (92%).
+- 2,000 typical mistakes were put into the code of the four projects one at a time: a missing `return`, a swapped argument, a wrong generic type, a lambda that returns the wrong thing. arro-jls reports an error for 92% of them, on the same line as javac for 84%. They were set aside during development.
+- Debugger expressions with lambdas and method references were compared with the same expressions compiled by javac, on Java 8, 17, 21 and 25: the values agree.
 
 ## Benchmarks
 
 A generated project of 100,000 lines in 1,334 files, the same LSP client for both servers, on a Windows 11 desktop. Times are medians; each value is the slower of two runs for arro-jls and the faster one for Eclipse JDT LS.
 
-| | arro-jls 0.2.0 | Eclipse JDT LS 1.63 |
+| | arro-jls 0.3.0 | Eclipse JDT LS 1.63 |
 |---|---:|---:|
-| Memory after indexing and queries (working set) | **54 MB** | 890 MB |
+| Memory after indexing and queries (working set) | **51 MB** | 890 MB |
 | Peak memory | **54 MB** | 890 MB |
-| Hover | **0.14 ms** | 3.2 ms |
-| Go to definition | **0.10 ms** | 3.6 ms |
-| Completion | **3.4 ms** | 17 ms |
-| Find references | **4.7 ms** | 165 ms |
-| Open a file to its diagnostics | **16 ms** | 1,747 ms |
-| Edit to fresh diagnostics | **0.8 ms** | 460 ms |
+| Hover | **0.13 ms** | 3.2 ms |
+| Go to definition | **0.09 ms** | 3.6 ms |
+| Completion | **3.6 ms** | 17 ms |
+| Find references | **3.4 ms** | 165 ms |
+| Open a file to its diagnostics | **20 ms** | 1,747 ms |
+| Edit to fresh diagnostics | **0.5 ms** | 460 ms |
 
-The table shows the cost of a request, not equal features: Eclipse JDT LS contains a full Java compiler. The generated files are also simpler than real code. In a large library such as Guava, completion right after an edit takes about 20 ms and memory grows to about 190 MB.
+The table shows the cost of a request, not equal features: Eclipse JDT LS contains a full Java compiler. The generated files are also simpler than real code. In real code it depends on the file: while typing in `Maps.java` of Guava, a file of more than 4,000 lines, completion takes about 40 ms (0.2.0: 96 ms) and up to 160 ms at worst places, with about 140 MB of memory.
 
 ## Install
 
@@ -234,7 +235,7 @@ Settings come from `initializationOptions` or `workspace/didChangeConfiguration`
 - **Gradle scripts are read as text.** Dependencies computed by build logic or added by plugins are not seen.
 - **Kotlin, Groovy and Scala** classes of the project are known by name. Their members are known once the project is built.
 - **Generated code** is seen only when its sources lie in a source folder of the project. Lombok is the exception.
-- **Debugger expressions** cannot contain lambdas or method references. Breakpoints inside lambdas work.
+- **Debugger expressions** can contain lambdas and method references, but no anonymous or local classes and no `synchronized` inside them.
 - **Formatting** follows indentation, margins and import order of the project, not every option of other formatters.
 - **Most quick fixes** change only the open file.
 

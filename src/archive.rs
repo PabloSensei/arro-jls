@@ -160,6 +160,12 @@ impl Archive {
         self.entries.keys().map(String::as_str)
     }
 
+    pub fn sorted_class_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.entries.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+    }
+
     /// Loads the uncompressed bytes of a class entry, e.g. `java/lang/String.class`.
     pub fn read_class(&self, internal_path: &str) -> Option<Vec<u8>> {
         self.read_entry(internal_path)

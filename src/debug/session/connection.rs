@@ -281,6 +281,23 @@ impl Session {
         Some(signature)
     }
 
+    pub(crate) fn class_modifiers(&mut self, class_id: u64) -> Option<u32> {
+        if let Some(info) = self.classes.get(&class_id)
+            && let Some(mods) = info.mods
+        {
+            return Some(mods);
+        }
+        let mut builder = self.builder();
+        builder.ref_type_id(class_id);
+        let reply = self.call_string(2, 3, builder.into_vec()).ok()?;
+        let mut cursor = Cursor::new(&reply, self.sizes);
+        let mods = cursor.i32().ok()? as u32;
+        if let Some(info) = self.classes.get_mut(&class_id) {
+            info.mods = Some(mods);
+        }
+        Some(mods)
+    }
+
     pub(crate) fn methods_of(&mut self, class_id: u64) -> Option<Vec<JdwpMethod>> {
         if let Some(info) = self.classes.get(&class_id)
             && let Some(methods) = &info.methods
@@ -923,6 +940,19 @@ impl Session {
         self.call_string(13, 3, builder.into_vec()).map(|_| ())
     }
 
+    pub(crate) fn array_set_bytes(&mut self, array_id: u64, bytes: &[u8]) -> Result<(), String> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut builder = self.builder();
+        builder
+            .object_id(array_id)
+            .i32(0)
+            .i32(bytes.len() as i32)
+            .bytes(bytes);
+        self.call_string(13, 3, builder.into_vec()).map(|_| ())
+    }
+
     pub(crate) fn active_thread(&mut self) -> Option<u64> {
         if let Some(thread) = self.current_thread {
             return Some(thread);
@@ -976,7 +1006,43 @@ impl Session {
 
     /// Re-reads the JDWP frame id of a suspended frame. Invoking a method resumes the
     /// thread internally and the VM may hand out new frame ids afterwards.
+    pub(crate) fn ensure_frame_current(&mut self, frame: &mut FrameRef) {
+        if self.frames_dirty {
+            self.refresh_frame_id(frame);
+        }
+    }
+
+    pub(crate) fn read_frame_values(
+        &mut self,
+        frame: &FrameRef,
+        slots: &[(i32, String)],
+    ) -> Result<HashMap<i32, JValue>, String> {
+        if slots.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut builder = self.builder();
+        builder
+            .object_id(frame.thread_id)
+            .frame_id(frame.frame_id)
+            .u32(slots.len() as u32);
+        for (slot, signature) in slots {
+            builder.i32(*slot).u8(descriptor_tag(signature));
+        }
+        let reply = self.call_string(16, 1, builder.into_vec())?;
+        let mut cursor = Cursor::new(&reply, self.sizes);
+        let count = cursor.i32().map_err(|error| error.message)?.max(0) as usize;
+        let mut values = HashMap::new();
+        for index in 0..count {
+            let value = cursor.tagged_value().map_err(|error| error.message)?;
+            if let Some((slot, _)) = slots.get(index) {
+                values.insert(*slot, value);
+            }
+        }
+        Ok(values)
+    }
+
     pub(crate) fn refresh_frame_id(&mut self, frame: &mut FrameRef) -> bool {
+        self.frames_dirty = false;
         let mut builder = self.builder();
         builder.object_id(frame.thread_id).i32(frame.depth).i32(1);
         let Ok(reply) = self.call_string(11, 6, builder.into_vec()) else {
@@ -1008,8 +1074,71 @@ impl Session {
     }
 
     pub(crate) fn fetch_top_frame(&mut self, thread_id: u64) -> Option<FrameRef> {
-        let frames = self.fetch_frames(thread_id, 0, 1).ok()?;
-        frames.into_iter().next()
+        let mut builder = self.builder();
+        builder.object_id(thread_id).i32(0).i32(1);
+        let reply = self.call_string(11, 6, builder.into_vec()).ok()?;
+        self.frames_dirty = false;
+        let mut cursor = Cursor::new(&reply, self.sizes);
+        let count = cursor.i32().ok()?;
+        if count < 1 {
+            return None;
+        }
+        let frame_id = cursor.frame_id().ok()?;
+        let location = cursor.location().ok()?;
+        let start = 0i32;
+        let key = (thread_id, frame_id);
+        let dap_id = if let Some(existing) = self.frames_by_key.get(&key) {
+            *existing
+        } else {
+            let id = self.next_frame_id;
+            self.next_frame_id += 1;
+            self.frames_by_key.insert(key, id);
+            id
+        };
+        let method = self.method_info(location.class_id, location.method_id);
+        let (method_name, is_static) = method
+            .as_ref()
+            .map(|method| (method.name.clone(), method.is_static()))
+            .unwrap_or_else(|| ("<unknown>".to_owned(), false));
+        let class_sig = self
+            .class_signature(location.class_id)
+            .unwrap_or_else(|| "L?;".to_owned());
+        let class_name = class_name_of_signature(&class_sig);
+        let line = self
+            .line_table(location.class_id, location.method_id)
+            .map(|entries| Self::line_for_index(&entries, location.index))
+            .unwrap_or(0);
+        let source = if class_sig.starts_with('[') {
+            None
+        } else {
+            self.source_for_class(location.class_id)
+        };
+        let mut source_ref = None;
+        if source.is_none() && !class_sig.starts_with('[') {
+            let has_source_file = self
+                .class_source_info(location.class_id)
+                .is_some_and(|(_, source_file, _, _)| !source_file.is_empty());
+            if has_source_file {
+                source_ref = self.ensure_class_outline(location.class_id);
+            }
+        }
+        let frame = FrameRef {
+            dap_id,
+            thread_id,
+            frame_id,
+            depth: start,
+            class_id: location.class_id,
+            method_id: location.method_id,
+            index: location.index,
+            line,
+            method_name,
+            class_name,
+            source,
+            source_ref,
+            is_static,
+        };
+        self.frames.insert(dap_id, frame.clone());
+        Some(frame)
     }
 
     pub(crate) fn fetch_frames(
@@ -1041,6 +1170,7 @@ impl Session {
         let mut builder = self.builder();
         builder.object_id(thread_id).i32(start).i32(length);
         let reply = self.call_string(11, 6, builder.into_vec())?;
+        self.frames_dirty = false;
         let mut cursor = Cursor::new(&reply, self.sizes);
         let count = cursor
             .i32()
@@ -1158,6 +1288,7 @@ impl Session {
                 }
             }
         };
+        self.frames_dirty = true;
         let reply = match self.call_timeout(set, command, data, timeout) {
             Ok(reply) => reply,
             Err(JDWPFailure::Error(code)) => {
@@ -1220,6 +1351,7 @@ impl Session {
             builder.value(&converted);
         }
         builder.u32(1);
+        self.frames_dirty = true;
         let reply = match self.call_timeout(3, 4, builder.into_vec(), timeout) {
             Ok(reply) => reply,
             Err(JDWPFailure::Error(code)) => {

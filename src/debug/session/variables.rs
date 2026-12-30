@@ -104,6 +104,14 @@ impl Session {
             Some(items) => items,
             None => Vec::new(),
         };
+        let request_hex = arguments
+            .get("format")
+            .and_then(|format| format.get("hex"))
+            .and_then(Value::as_bool);
+        let previous_hex = self.hex_values;
+        if let Some(hex) = request_hex {
+            self.hex_values = hex;
+        }
         let end = if count == 0 {
             items.len()
         } else {
@@ -131,6 +139,7 @@ impl Session {
             }
             variables.push(entry);
         }
+        self.hex_values = previous_hex;
         self.respond_ok(request_seq, command, json!({"variables": variables}));
     }
 
@@ -360,9 +369,10 @@ impl Session {
     // ------------------------------------------------------------------
 
     pub(super) fn collect_local_variables(&mut self, frame_id: i64) -> Vec<VarItem> {
-        let Some(frame) = self.frames.get(&frame_id).cloned() else {
+        let Some(mut frame) = self.frames.get(&frame_id).cloned() else {
             return Vec::new();
         };
+        self.ensure_frame_current(&mut frame);
         let mut items = Vec::new();
         if let Some((value, type_name)) = self.frame_this(&frame) {
             let reference = self.handle_for_value(&value);

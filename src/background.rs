@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 use serde_json::Value;
@@ -37,20 +38,75 @@ pub(crate) struct Result {
     pub revision: u64,
     pub uri: String,
     pub diagnostics: Vec<Value>,
+    pub open: bool,
+    pub version: Option<i64>,
+}
+
+pub(crate) struct OpenJob {
+    pub uri: String,
+    pub document: Arc<crate::server::Document>,
+    pub workspace_known: bool,
+    pub unresolved: bool,
+    pub inspections: HashMap<String, String>,
+    pub generation: u64,
+    pub version: Option<i64>,
+}
+
+pub(crate) struct VerifyJob {
+    pub uri: String,
+    pub document: Arc<crate::server::Document>,
+    pub workspace_known: bool,
+    pub unresolved: bool,
+    pub inspections: HashMap<String, String>,
+    pub token: u64,
+    pub version: Option<i64>,
+}
+
+pub(crate) struct VerifyResult {
+    pub uri: String,
+    pub token: u64,
+    pub version: Option<i64>,
+    pub diagnostics: Vec<Value>,
 }
 
 pub(crate) struct Background {
     tx: Sender<Job>,
+    open_tx: Sender<OpenJob>,
+    verify_tx: Sender<VerifyJob>,
 }
 
 impl Background {
     pub(crate) fn new(events: Sender<Event>) -> Self {
         let (tx, jobs) = mpsc::channel::<Job>();
+        let (open_tx, open_jobs) = mpsc::channel::<OpenJob>();
+        let open_events = events.clone();
+        let (verify_tx, verify_jobs) = mpsc::channel::<VerifyJob>();
+        let verify_events = events.clone();
         let _ = std::thread::Builder::new()
             .name("arro-diagnostics".to_owned())
             .stack_size(32 * 1024 * 1024)
             .spawn(move || worker(jobs, events));
-        Self { tx }
+        let _ = std::thread::Builder::new()
+            .name("arro-open-diagnostics".to_owned())
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || open_worker(open_jobs, open_events));
+        let _ = std::thread::Builder::new()
+            .name("arro-verify-diagnostics".to_owned())
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || verify_worker(verify_jobs, verify_events));
+        Self {
+            tx,
+            open_tx,
+            verify_tx,
+        }
+    }
+
+    pub(crate) fn submit_open(&self, job: OpenJob) {
+        let _ = self.open_tx.send(job);
+    }
+
+    pub(crate) fn submit_verify(&self, job: VerifyJob) {
+        let _ = self.verify_tx.send(job);
     }
 
     pub(crate) fn submit_full(
@@ -155,14 +211,30 @@ fn worker(jobs: Receiver<Job>, events: Sender<Event>) {
         }
         if let Some((uri, path, revision)) = queue.pop_front() {
             pending.remove(&uri);
-            if let Some(diagnostics) =
+            let computed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if crate::panic_guard::test_marker(&uri) {
+                    panic!("test background panic");
+                }
                 crate::server::background_diagnostics(&uri, &path, unresolved, &inspections)
+            }));
+            let diagnostics = match computed {
+                Ok(diagnostics) => diagnostics,
+                Err(_) => {
+                    reset_worker_state();
+                    analyzed_since_reset = 0;
+                    std::thread::yield_now();
+                    continue;
+                }
+            };
+            if let Some(diagnostics) = diagnostics
                 && events
                     .send(Event::Background(Result {
                         generation,
                         revision,
                         uri,
                         diagnostics,
+                        open: false,
+                        version: None,
                     }))
                     .is_err()
             {
@@ -190,6 +262,75 @@ fn worker(jobs: Receiver<Job>, events: Sender<Event>) {
                 &mut pending,
             ),
             Err(_) => return,
+        }
+    }
+}
+
+fn open_worker(jobs: Receiver<OpenJob>, events: Sender<Event>) {
+    for job in jobs {
+        let computed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if crate::panic_guard::test_marker(&job.uri) {
+                panic!("test open diagnostics panic");
+            }
+            crate::server::open_document_diagnostics(
+                &job.uri,
+                &job.document,
+                job.workspace_known,
+                job.unresolved,
+                &job.inspections,
+            )
+        }));
+        let diagnostics = match computed {
+            Ok(diagnostics) => diagnostics,
+            Err(_) => {
+                reset_worker_state();
+                Vec::new()
+            }
+        };
+        if events
+            .send(Event::Background(Result {
+                generation: job.generation,
+                revision: 0,
+                uri: job.uri,
+                diagnostics,
+                open: true,
+                version: job.version,
+            }))
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+fn verify_worker(jobs: Receiver<VerifyJob>, events: Sender<Event>) {
+    for job in jobs {
+        let computed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if crate::panic_guard::test_marker(&job.uri) {
+                panic!("test verify panic");
+            }
+            crate::server::verified_open_diagnostics(
+                &job.uri,
+                &job.document,
+                job.workspace_known,
+                job.unresolved,
+                &job.inspections,
+            )
+        }));
+        reset_worker_state();
+        let Ok(diagnostics) = computed else {
+            continue;
+        };
+        if events
+            .send(Event::Verified(VerifyResult {
+                uri: job.uri,
+                token: job.token,
+                version: job.version,
+                diagnostics,
+            }))
+            .is_err()
+        {
+            return;
         }
     }
 }

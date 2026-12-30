@@ -369,6 +369,7 @@ impl ParseContext {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct Universe {
     pub doc_classes: HashMap<String, Arc<ClassInfo>>,
     pub doc_top_level: HashMap<String, String>,
@@ -937,11 +938,6 @@ impl Universe {
         }
         if !key.contains('.')
             && let Some(ty) = index.find_embedded_type(key)
-        {
-            return Some(ty);
-        }
-        if !key.contains('.')
-            && let Some(ty) = index.cached_external_simple(key)
         {
             return Some(ty);
         }
@@ -3006,6 +3002,10 @@ pub fn invalidate_workspace_classes(uri: &str) {
 pub fn clear_workspace_classes() {
     WORKSPACE_CLASS_CACHE.with(|cell| cell.borrow_mut().clear());
     BUILTIN_CLASS_CACHE.with(|cell| cell.borrow_mut().clear());
+}
+
+pub fn clear_workspace_class_info_cache() {
+    WORKSPACE_CLASS_CACHE.with(|cell| cell.borrow_mut().clear());
 }
 
 fn cached_builtin_class(key: &str) -> Option<Arc<ClassInfo>> {

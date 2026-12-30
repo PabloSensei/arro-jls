@@ -17,6 +17,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -58,7 +59,7 @@ fn declaration_fingerprint(document: &Document) -> Vec<(String, String)> {
         .index
         .symbols
         .iter()
-        .filter(|symbol| !symbol.kind.is_type() || true)
+        .filter(|symbol| symbol.kind != SymbolKind::Local)
         .map(|symbol| (symbol.name.clone(), symbol.detail.clone()))
         .collect()
 }
@@ -86,7 +87,8 @@ fn attach_model_issue(index: &mut JavaIndex, issue: &crate::java::Issue) {
     }
 }
 
-struct Document {
+#[derive(Clone)]
+pub(crate) struct Document {
     path: Option<PathBuf>,
     text: String,
     lines: LineIndex,
@@ -95,6 +97,8 @@ struct Document {
     docs: Vec<DocComment>,
     version: Option<i64>,
     dirty: bool,
+    model_issue: Option<crate::java::Issue>,
+    model_workspace: bool,
 }
 
 /// Transient parsed source for closed workspace files, reused by all symbols
@@ -144,8 +148,8 @@ impl Document {
         if let Some(model) = &model {
             index.issues.extend(model.issues.iter().cloned());
         }
-        if let Some(issue) = model_issue {
-            attach_model_issue(&mut index, &issue);
+        if let Some(issue) = &model_issue {
+            attach_model_issue(&mut index, issue);
         }
         index.issues.sort_by_key(|issue| (issue.start, issue.end));
         let path = uri_to_path(uri);
@@ -159,10 +163,13 @@ impl Document {
             docs,
             version,
             dirty: false,
+            model_issue,
+            model_workspace: workspace_ready,
         }
     }
 
     fn update(&mut self, changes: &[Value], workspace_ready: bool) {
+        let old_text = self.text.clone();
         for change in changes {
             let Some(new_text) = change.get("text").and_then(Value::as_str) else {
                 continue;
@@ -181,6 +188,76 @@ impl Document {
             // A batch of incremental edits refers to the text after every earlier edit.
             self.lines = LineIndex::new(&self.text);
         }
+        if crate::panic_guard::test_marker(&self.text) {
+            panic!("test document update panic");
+        }
+        let new_index = java::parse(&self.text);
+        let same_tokens = self.model_issue.is_none()
+            && self.model_workspace == workspace_ready
+            && self
+                .model
+                .as_ref()
+                .is_some_and(|model| model.issues.is_empty() && model.repaired_spans.is_empty())
+            && self.index.tokens.len() == new_index.tokens.len()
+            && self
+                .index
+                .tokens
+                .iter()
+                .zip(&new_index.tokens)
+                .all(|(old, new)| {
+                    old == new
+                        && old_text.get(old.start..old.end) == self.text.get(new.start..new.end)
+                });
+        self.index = new_index;
+        let _ = builtins();
+        if !same_tokens {
+            let previous_model = self.model.take();
+            let previous = previous_model
+                .as_ref()
+                .map(|model| (model, old_text.as_str()));
+            let assume_broken = self.model_issue.is_some()
+                || self.model.as_ref().is_some_and(|model| {
+                    !model.issues.is_empty() || !model.repaired_spans.is_empty()
+                });
+            let parse = || {
+                if assume_broken {
+                    SemanticModel::parse_with_error_analyzed_incremental_broken(
+                        &self.text,
+                        previous,
+                        workspace_ready,
+                    )
+                } else {
+                    SemanticModel::parse_with_error_analyzed_incremental(
+                        &self.text,
+                        previous,
+                        workspace_ready,
+                    )
+                }
+            };
+            let (model, model_issue) =
+                crate::model::with_flow_analysis(|| crate::model::with_builtin_fallback(parse));
+            drop(previous_model);
+            self.model = model;
+            self.model_issue = model_issue;
+            self.model_workspace = workspace_ready;
+        }
+        if let Some(model) = &self.model {
+            self.index.issues.extend(model.issues.iter().cloned());
+        }
+        if let Some(issue) = &self.model_issue {
+            attach_model_issue(&mut self.index, issue);
+        }
+        self.index
+            .issues
+            .sort_by_key(|issue| (issue.start, issue.end));
+        self.docs = javadoc::scan_javadocs(&self.text);
+        self.dirty = true;
+    }
+
+    /// Re-parses the semantic model from scratch for the current text after a
+    /// background verification found stale diagnostics.
+    fn reparse_fresh(&mut self, workspace_ready: bool) {
+        crate::typeenv::clear_workspace_class_info_cache();
         self.index = java::parse(&self.text);
         let _ = builtins();
         let parse = || {
@@ -195,19 +272,20 @@ impl Document {
         if let Some(model) = &model {
             self.index.issues.extend(model.issues.iter().cloned());
         }
-        if let Some(issue) = model_issue {
-            attach_model_issue(&mut self.index, &issue);
+        if let Some(issue) = &model_issue {
+            attach_model_issue(&mut self.index, issue);
         }
         self.index
             .issues
             .sort_by_key(|issue| (issue.start, issue.end));
-        self.docs = javadoc::scan_javadocs(&self.text);
         self.model = model;
-        self.dirty = true;
+        self.model_issue = model_issue;
+        self.model_workspace = workspace_ready;
     }
 
     /// Re-parses the semantic model after project-wide types became available.
     fn reparse_model(&mut self) {
+        crate::typeenv::clear_workspace_class_info_cache();
         self.index = java::parse(&self.text);
         let _ = builtins();
         let (model, model_issue) = crate::model::with_flow_analysis(|| {
@@ -218,13 +296,15 @@ impl Document {
         if let Some(model) = &model {
             self.index.issues.extend(model.issues.iter().cloned());
         }
-        if let Some(issue) = model_issue {
-            attach_model_issue(&mut self.index, &issue);
+        if let Some(issue) = &model_issue {
+            attach_model_issue(&mut self.index, issue);
         }
         self.index
             .issues
             .sort_by_key(|issue| (issue.start, issue.end));
         self.model = model;
+        self.model_issue = model_issue;
+        self.model_workspace = true;
     }
 }
 
@@ -620,10 +700,11 @@ pub(crate) enum Event {
     InputClosed,
     ScanReady,
     Background(crate::background::Result),
+    Verified(crate::background::VerifyResult),
 }
 
 pub struct Server {
-    open: HashMap<String, Document>,
+    open: HashMap<String, Arc<Document>>,
     root: Option<PathBuf>,
     files: Option<Vec<WorkspaceFile>>,
     scan_receiver: Option<Receiver<ScanOutput>>,
@@ -652,9 +733,15 @@ pub struct Server {
     /// Newest background request revision per URI; older worker results are
     /// discarded even when the file was reopened or closed in between.
     background_revisions: HashMap<String, u64>,
+    open_job_generations: HashMap<String, u64>,
+    next_open_job_generation: u64,
     next_background_revision: u64,
     /// Workspace paths changed on disk while the initial scan was running.
     dirty_disk_paths: HashSet<PathBuf>,
+    verify_tokens: HashMap<String, u64>,
+    next_verify_token: u64,
+    verify_due: HashMap<String, Instant>,
+    open_published: HashMap<String, (Option<i64>, Vec<Value>, bool)>,
     /// The debugger commands and sessions.
     debugger: crate::debug::DebugManager,
 }
@@ -686,8 +773,14 @@ impl Server {
             diagnostics_stale: false,
             publication: crate::publication::PublicationJournal::new(),
             background_revisions: HashMap::new(),
+            open_job_generations: HashMap::new(),
+            next_open_job_generation: 0,
             next_background_revision: 0,
             dirty_disk_paths: HashSet::new(),
+            verify_tokens: HashMap::new(),
+            next_verify_token: 0,
+            verify_due: HashMap::new(),
+            open_published: HashMap::new(),
             debugger: crate::debug::DebugManager::new(),
         }
     }
@@ -696,9 +789,54 @@ impl Server {
         self.shutdown
     }
 
-    /// Handles one JSON-RPC message. Returns false when the server should exit.
+    /// Handles one JSON-RPC message, containing panics so one request or
+    /// notification cannot terminate the server. Returns false when it should exit.
     pub fn handle(&mut self, message: Value, send: &mut dyn FnMut(Value)) -> bool {
+        let id = message.get("id").cloned();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.handle_inner(message, send)
+        }));
+        match result {
+            Ok(keep_running) => keep_running,
+            Err(_) => {
+                self.recover_after_panic();
+                if let Some(id) = id {
+                    send(error(id, -32603, "internal error"));
+                }
+                true
+            }
+        }
+    }
+
+    fn recover_after_panic(&mut self) {
+        crate::typeenv::clear_workspace_classes();
+        crate::types::reset_store();
+        self.member_completion_cache.clear();
+        self.semantic_token_cache.clear();
+        self.code_lens_cache.clear();
+        self.open_published.clear();
+        self.background_pending_empty.clear();
+        let workspace_known = self.files.is_some();
+        let uris: Vec<String> = self.open.keys().cloned().collect();
+        self.next_open_job_generation = self.next_open_job_generation.wrapping_add(1);
+        for uri in uris {
+            if let Some(document) = self.open.get_mut(&uri) {
+                Arc::make_mut(document).reparse_fresh(workspace_known);
+            }
+            self.open_job_generations
+                .insert(uri.clone(), self.next_open_job_generation);
+            self.update_cached_document(&uri);
+        }
+        for uri in self.open.keys().cloned().collect::<Vec<_>>() {
+            self.schedule_verification(&uri);
+        }
+    }
+
+    fn handle_inner(&mut self, message: Value, send: &mut dyn FnMut(Value)) -> bool {
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        if crate::panic_guard::test_hook_enabled() && method == "$/__arroTestPanic" {
+            panic!("test request panic");
+        }
         if self.debug {
             eprintln!("arro-jls: <- {method}");
         }
@@ -849,6 +987,13 @@ impl Server {
         if !self.publication.admit(uri, version) {
             return;
         }
+        let diagnostics = params
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        self.open_published
+            .insert(uri.to_owned(), (version, diagnostics, true));
         send(notification("textDocument/publishDiagnostics", params));
     }
 
@@ -857,6 +1002,138 @@ impl Server {
         for uri in uris {
             self.publish_open_document(&uri, workspace_known, send);
         }
+    }
+
+    fn schedule_verification(&mut self, uri: &str) {
+        self.next_verify_token = self.next_verify_token.wrapping_add(1);
+        let token = self.next_verify_token;
+        self.verify_tokens.insert(uri.to_owned(), token);
+        self.verify_due
+            .insert(uri.to_owned(), Instant::now() + Duration::from_millis(400));
+    }
+
+    fn cancel_verification(&mut self, uri: &str) {
+        self.verify_tokens.remove(uri);
+        self.verify_due.remove(uri);
+        self.open_published.remove(uri);
+    }
+
+    pub fn next_verify_timeout(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.verify_due
+            .values()
+            .map(|due| due.saturating_duration_since(now))
+            .min()
+    }
+
+    pub fn fire_due_verifications(&mut self) {
+        let now = Instant::now();
+        let due: Vec<String> = self
+            .verify_due
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .map(|(uri, _)| uri.clone())
+            .collect();
+        for uri in due {
+            self.verify_due.remove(&uri);
+            let Some(token) = self.verify_tokens.get(&uri).copied() else {
+                continue;
+            };
+            let Some(document) = self.open.get(&uri).cloned() else {
+                continue;
+            };
+            let version = document.version;
+            self.background.submit_verify(crate::background::VerifyJob {
+                uri,
+                document,
+                workspace_known: self.files.is_some(),
+                unresolved: self.settings.unresolved_diagnostics,
+                inspections: self.settings.inspections.clone(),
+                token,
+                version,
+            });
+        }
+    }
+
+    pub fn on_verified_result(&mut self, result: crate::background::VerifyResult) -> Vec<Value> {
+        if self.verify_tokens.get(&result.uri).copied() != Some(result.token) {
+            return Vec::new();
+        }
+        let Some(document) = self.open.get(&result.uri) else {
+            return Vec::new();
+        };
+        if document.version != result.version {
+            return Vec::new();
+        }
+        let unchanged = matches!(
+            self.open_published.get(&result.uri),
+            Some((version, diagnostics, _))
+                if *version == result.version && *diagnostics == result.diagnostics
+        );
+        if unchanged {
+            if let Some(document) = self.open.get_mut(&result.uri) {
+                let document = Arc::make_mut(document);
+                if let Some(analysis) = document
+                    .model
+                    .as_mut()
+                    .and_then(|model| model.analysis.as_mut())
+                {
+                    analysis.cache = None;
+                }
+            }
+            return Vec::new();
+        }
+        let workspace_known = self.files.is_some();
+        if let Some(document) = self.open.get_mut(&result.uri) {
+            Arc::make_mut(document).reparse_fresh(workspace_known);
+        } else {
+            return Vec::new();
+        }
+        self.semantic_token_cache.remove(&result.uri);
+        self.update_cached_document(&result.uri);
+        let Some(document) = self.open.get(&result.uri) else {
+            return Vec::new();
+        };
+        if document.version != result.version {
+            return Vec::new();
+        }
+        let mut params = document_diagnostics_params(
+            &result.uri,
+            document,
+            workspace_known,
+            self.settings.unresolved_diagnostics,
+            &self.settings.inspections,
+        );
+        if result.version.is_none() {
+            params["version"] = Value::Null;
+        }
+        if !self.publication.admit(&result.uri, result.version) {
+            return Vec::new();
+        }
+        let diagnostics = params
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        self.open_published
+            .insert(result.uri.clone(), (result.version, diagnostics, true));
+        vec![notification("textDocument/publishDiagnostics", params)]
+    }
+
+    fn schedule_open_diagnostics(&self, uri: &str, document: Arc<Document>, workspace_known: bool) {
+        let Some(&generation) = self.open_job_generations.get(uri) else {
+            return;
+        };
+        let version = document.version;
+        self.background.submit_open(crate::background::OpenJob {
+            uri: uri.to_owned(),
+            document,
+            workspace_known,
+            unresolved: self.settings.unresolved_diagnostics,
+            inspections: self.settings.inspections.clone(),
+            generation,
+            version,
+        });
     }
 
     fn next_background_revision(&mut self, uri: &str) -> u64 {
@@ -1092,14 +1369,26 @@ impl Server {
             .pointer("/textDocument/version")
             .and_then(Value::as_i64);
         let workspace_known = self.files.is_some();
-        let document = Document::new(uri, text, version, workspace_known);
-        self.open.insert(uri.to_owned(), document);
+        self.cancel_verification(uri);
+        crate::typeenv::clear_workspace_class_info_cache();
+        let mut document = Document::new(uri, text, version, workspace_known);
+        if let Some(path) = &document.path
+            && fs::read_to_string(path).ok().as_deref() != Some(document.text.as_str())
+        {
+            document.dirty = true;
+        }
+        let document = Arc::new(document);
+        self.open.insert(uri.to_owned(), Arc::clone(&document));
+        self.member_completion_cache.clear();
+        self.next_open_job_generation = self.next_open_job_generation.wrapping_add(1);
+        self.open_job_generations
+            .insert(uri.to_owned(), self.next_open_job_generation);
         self.publication.opened(uri);
         // Opening invalidates a background check that may already be reading
         // the file, even if the document is closed again before it finishes.
         self.next_background_revision(uri);
-        self.publish_open_document(uri, workspace_known, send);
         self.update_cached_document(uri);
+        self.publish_open_document(uri, workspace_known, send);
     }
 
     fn did_change(&mut self, params: &Value, send: &mut dyn FnMut(Value)) {
@@ -1126,10 +1415,14 @@ impl Server {
                     .collect()
             })
             .unwrap_or_default();
-        let fingerprint_before = self.open.get(uri).map(declaration_fingerprint);
-        let Some(document) = self.open.get_mut(uri) else {
+        let fingerprint_before = self
+            .open
+            .get(uri)
+            .map(|document| declaration_fingerprint(document));
+        let Some(document_arc) = self.open.get_mut(uri) else {
             return;
         };
+        let document = Arc::make_mut(document_arc);
         document.update(changes, workspace_known);
         if let Some(model) = document.model.as_ref() {
             changed_type_names.extend(
@@ -1139,6 +1432,7 @@ impl Server {
                     .map(|ty| ty.name.rsplit('.').next().unwrap_or(&ty.name).to_owned()),
             );
         }
+        crate::builtins::invalidate_external_names(&changed_type_names);
         self.member_completion_cache.retain(|(ty, _, _, _), _| {
             crate::types::class_name(*ty)
                 .is_none_or(|name| !changed_type_names.contains(name.as_ref()))
@@ -1147,12 +1441,20 @@ impl Server {
             document.version = version;
         }
         // Only the changed document is re-parsed; the workspace cache is updated per file.
-        self.publish_open_document(uri, workspace_known, send);
-        let fingerprint_after = self.open.get(uri).map(declaration_fingerprint);
+        let fingerprint_after = self
+            .open
+            .get(uri)
+            .map(|document| declaration_fingerprint(document));
         self.update_cached_document(uri);
         if fingerprint_before != fingerprint_after {
             // A changed declaration (signature, field, type) invalidates the
-            // diagnostics of other open documents that use it.
+            // cached workspace class shapes and the diagnostics of other open
+            // documents that use it.
+            crate::typeenv::clear_workspace_class_info_cache();
+            if let Some(document) = self.open.get_mut(uri) {
+                Arc::make_mut(document).reparse_fresh(workspace_known);
+            }
+            self.update_cached_document(uri);
             let others: Vec<String> = self
                 .open
                 .keys()
@@ -1161,7 +1463,7 @@ impl Server {
                 .collect();
             for other in &others {
                 if let Some(document) = self.open.get_mut(other) {
-                    document.reparse_model();
+                    Arc::make_mut(document).reparse_model();
                 }
             }
             for other in others {
@@ -1169,6 +1471,12 @@ impl Server {
             }
             self.schedule_affected_files(&changed_type_names);
         }
+        let snapshot = self.open.get(uri).cloned();
+        if let Some(snapshot) = snapshot {
+            // Diagnostics run on a worker so a completion request never waits for them.
+            self.schedule_open_diagnostics(uri, snapshot, workspace_known);
+        }
+        self.schedule_verification(uri);
     }
 
     fn did_save(&mut self, params: &Value) {
@@ -1225,6 +1533,8 @@ impl Server {
             return;
         };
         self.publication.closed(uri);
+        self.open_job_generations.remove(uri);
+        self.cancel_verification(uri);
         self.next_background_revision(uri);
         if self.files.is_none()
             && let Some(path) = &document.path
@@ -1232,6 +1542,7 @@ impl Server {
             self.dirty_disk_paths.insert(path.clone());
         }
         self.code_lens_cache.clear();
+        self.member_completion_cache.clear();
         if document.dirty {
             let changed_type_names: HashSet<String> = document
                 .model
@@ -1250,6 +1561,14 @@ impl Server {
             });
         }
         self.semantic_token_cache.remove(uri);
+        if let Some(model) = document.model.as_ref() {
+            let names: HashSet<String> = model
+                .types
+                .iter()
+                .map(|ty| ty.name.rsplit('.').next().unwrap_or(&ty.name).to_owned())
+                .collect();
+            crate::builtins::invalidate_external_names(&names);
+        }
         send(notification(
             "textDocument/publishDiagnostics",
             json!({"uri": uri, "diagnostics": []}),
@@ -1257,7 +1576,7 @@ impl Server {
         if self.open.is_empty() {
             crate::types::maybe_reset_store();
         }
-        if let Some(path) = document.path {
+        if let Some(path) = document.path.clone() {
             if self.files.is_some() && document.dirty {
                 let scanned = scan_single_file(&path);
                 if let Some(files) = self.files.as_mut() {
@@ -1417,7 +1736,7 @@ impl Server {
             let open_uris: Vec<String> = self.open.keys().cloned().collect();
             for open_uri in open_uris {
                 if let Some(document) = self.open.get_mut(&open_uri) {
-                    document.reparse_model();
+                    Arc::make_mut(document).reparse_model();
                 }
             }
             self.publish_open_diagnostics(true, send);
@@ -4483,7 +4802,7 @@ impl Server {
                                 &mut actions,
                             );
                         }
-                    } else if issue.code == "incompatible-types" {
+                    } else if issue.code == "incompatible-types" || issue.code == "lambda-return" {
                         push_structured_incompatible_quickfix(
                             document,
                             model,
@@ -4670,11 +4989,9 @@ impl Server {
                     let name = java::token_text(&document.text, &token);
                     let preceded_by_dot = token_index > 0
                         && document.index.tokens[token_index - 1].kind == TokKind::Dot;
-                    let line_start = document.text[..token.start]
-                        .rfind('\n')
-                        .map_or(0, |index| index + 1);
-                    let line_prefix = document.text[line_start..token.start].trim_start();
-                    let in_import = line_prefix.starts_with("import ");
+                    let in_import = model.import_decls.iter().any(|import| {
+                        token.start >= import.span_start && token.end <= import.span_end
+                    });
                     let declared_here = model
                         .types
                         .iter()
@@ -6766,7 +7083,7 @@ impl Server {
         let open_uris: Vec<String> = self.open.keys().cloned().collect();
         for uri in open_uris {
             if let Some(document) = self.open.get_mut(&uri) {
-                document.reparse_model();
+                Arc::make_mut(document).reparse_model();
             }
             if let Some(document) = self.open.get(&uri)
                 && document.path.is_some()
@@ -6900,6 +7217,32 @@ impl Server {
 
     /// Handles one background diagnostics result delivered by the worker.
     pub fn on_background_result(&mut self, result: crate::background::Result) -> Vec<Value> {
+        if result.open {
+            if self.open_job_generations.get(&result.uri) != Some(&result.generation) {
+                return Vec::new();
+            }
+            if !self.open.contains_key(&result.uri) {
+                return Vec::new();
+            }
+            if let Some((version, _, settled)) = self.open_published.get(&result.uri)
+                && *settled
+                && *version == result.version
+            {
+                return Vec::new();
+            }
+            if !self.publication.admit(&result.uri, result.version) {
+                return Vec::new();
+            }
+            self.open_published.insert(
+                result.uri.clone(),
+                (result.version, result.diagnostics.clone(), false),
+            );
+            let mut params = json!({"uri": result.uri, "diagnostics": result.diagnostics});
+            if let Some(version) = result.version {
+                params["version"] = json!(version);
+            }
+            return vec![notification("textDocument/publishDiagnostics", params)];
+        }
         if !self.settings.background_diagnostics
             || (self.files.is_none() && self.scanned_files.is_none())
         {
@@ -8514,6 +8857,31 @@ fn unused_imports(document: &Document) -> Vec<&ImportInfo> {
     let Some(model) = &document.model else {
         return Vec::new();
     };
+    let mut imports: Vec<(usize, usize)> = model
+        .import_decls
+        .iter()
+        .map(|import| (import.span_start, import.span_end))
+        .collect();
+    imports.sort_unstable();
+    let mut used_outside: HashSet<&str> = HashSet::new();
+    let mut import_index = 0usize;
+    for token in &document.index.tokens {
+        if token.kind != TokKind::Ident {
+            continue;
+        }
+        while import_index < imports.len() && imports[import_index].1 <= token.start {
+            import_index += 1;
+        }
+        if import_index < imports.len()
+            && token.start >= imports[import_index].0
+            && token.end <= imports[import_index].1
+        {
+            continue;
+        }
+        if let Some(text) = document.text.get(token.start..token.end) {
+            used_outside.insert(text);
+        }
+    }
     let mut seen = HashSet::new();
     model
         .import_decls
@@ -8523,7 +8891,7 @@ fn unused_imports(document: &Document) -> Vec<&ImportInfo> {
                 && !import.is_module
                 && !import.simple_name.is_empty()
                 && seen.insert((import.path.clone(), import.is_static))
-                && !is_import_used(document, import)
+                && !used_outside.contains(import.simple_name.as_str())
         })
         .collect()
 }
@@ -10688,6 +11056,57 @@ fn publish_document_diagnostics(
     send(notification("textDocument/publishDiagnostics", params));
 }
 
+/// Full from-scratch diagnostics used to verify the incremental quick answer.
+pub(crate) fn verified_open_diagnostics(
+    uri: &str,
+    document: &Document,
+    workspace_known: bool,
+    unresolved_enabled: bool,
+    inspections: &HashMap<String, String>,
+) -> Vec<Value> {
+    let _snapshot = crate::semantic::analysis_snapshot();
+    let fresh = Document::new(
+        uri,
+        document.text.clone(),
+        document.version,
+        workspace_known,
+    );
+    let params = document_diagnostics_params(
+        uri,
+        &fresh,
+        workspace_known,
+        unresolved_enabled,
+        inspections,
+    );
+    params
+        .get("diagnostics")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Diagnostics of an open document, computed on the background worker.
+pub(crate) fn open_document_diagnostics(
+    uri: &str,
+    document: &Document,
+    workspace_known: bool,
+    unresolved_enabled: bool,
+    inspections: &HashMap<String, String>,
+) -> Vec<Value> {
+    let params = document_diagnostics_params(
+        uri,
+        document,
+        workspace_known,
+        unresolved_enabled,
+        inspections,
+    );
+    params
+        .get("diagnostics")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// Diagnostics of a closed workspace file, computed on the background worker.
 pub(crate) fn background_diagnostics(
     uri: &str,
@@ -10717,18 +11136,17 @@ fn count_ident_occurrences(text: &str, name: &str) -> usize {
     if name.is_empty() {
         return 0;
     }
-    let bytes = text.as_bytes();
     let mut count = 0usize;
     let mut i = 0usize;
-    while i < bytes.len() {
-        let ch = bytes[i] as char;
-        if ch.is_ascii_alphabetic() || ch == '_' || ch == '$' {
+    while i < text.len() {
+        let ch = text[i..].chars().next().expect("char boundary");
+        if java::is_ident_start(ch) {
             let start = i;
-            i += 1;
-            while i < bytes.len() {
-                let c = bytes[i] as char;
-                if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
-                    i += 1;
+            i += ch.len_utf8();
+            while i < text.len() {
+                let c = text[i..].chars().next().expect("char boundary");
+                if java::is_ident_continue(c) {
+                    i += c.len_utf8();
                 } else {
                     break;
                 }
@@ -10737,32 +11155,31 @@ fn count_ident_occurrences(text: &str, name: &str) -> usize {
                 count += 1;
             }
         } else {
-            i += 1;
+            i += ch.len_utf8();
         }
     }
     count
 }
 
 fn identifier_counts(text: &str) -> HashMap<&str, usize> {
-    let bytes = text.as_bytes();
     let mut counts: HashMap<&str, usize> = HashMap::new();
     let mut i = 0usize;
-    while i < bytes.len() {
-        let ch = bytes[i] as char;
-        if ch.is_ascii_alphabetic() || ch == '_' || ch == '$' {
+    while i < text.len() {
+        let ch = text[i..].chars().next().expect("char boundary");
+        if java::is_ident_start(ch) {
             let start = i;
-            i += 1;
-            while i < bytes.len() {
-                let c = bytes[i] as char;
-                if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
-                    i += 1;
+            i += ch.len_utf8();
+            while i < text.len() {
+                let c = text[i..].chars().next().expect("char boundary");
+                if java::is_ident_continue(c) {
+                    i += c.len_utf8();
                 } else {
                     break;
                 }
             }
             *counts.entry(&text[start..i]).or_insert(0) += 1;
         } else {
-            i += 1;
+            i += ch.len_utf8();
         }
     }
     counts
@@ -11176,7 +11593,7 @@ struct TypeHierarchy {
 }
 
 impl TypeHierarchy {
-    fn new(open: &HashMap<String, Document>, files: &[WorkspaceFile]) -> Self {
+    fn new(open: &HashMap<String, Arc<Document>>, files: &[WorkspaceFile]) -> Self {
         let mut supertypes: HashMap<String, Vec<String>> = HashMap::new();
         for file in files {
             for symbol in &file.symbols {
@@ -11974,6 +12391,8 @@ mod publication_tests {
             revision,
             uri: uri.to_owned(),
             diagnostics: vec![json!({"message": "problem"})],
+            open: false,
+            version: None,
         }
     }
 

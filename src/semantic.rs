@@ -82,7 +82,9 @@ fn with_registry<R>(f: impl FnOnce(&Registry) -> Option<R>) -> Option<R> {
         if let Some(snapshot) = cell.borrow().as_ref() {
             return f(snapshot);
         }
-        let guard = registry().read().ok()?;
+        let guard = registry()
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
         f(&guard)
     })
 }
@@ -409,7 +411,8 @@ pub fn resolve_fqn_type(fqn: &str) -> Option<(String, Arc<SemanticModel>, usize)
         });
     }
     let generation = registry_generation().load(Ordering::Acquire);
-    if let Ok(cache) = fqn_cache().read() {
+    {
+        let cache = fqn_cache().read().unwrap_or_else(|e| e.into_inner());
         if cache.0 == generation {
             if let Some(found) = cache.1.get(fqn) {
                 return found.clone();
@@ -417,7 +420,8 @@ pub fn resolve_fqn_type(fqn: &str) -> Option<(String, Arc<SemanticModel>, usize)
         }
     }
     let result = resolve_fqn_type_uncached(fqn);
-    if let Ok(mut cache) = fqn_cache().write() {
+    {
+        let mut cache = fqn_cache().write().unwrap_or_else(|e| e.into_inner());
         if cache.0 != generation {
             cache.1.clear();
             cache.0 = generation;
@@ -790,6 +794,19 @@ pub fn supertypes_for_model(
 pub fn nested_type_exists(name: &str) -> bool {
     with_registry(|registry| Some(registry.nested_names.contains_key(simple_type_name(name))))
         .unwrap_or(false)
+}
+
+/// Whether a workspace file declares a type in this package.
+pub fn package_exists(package: &str) -> bool {
+    with_registry(|registry| {
+        Some(
+            registry
+                .files
+                .values()
+                .any(|model| model.package == package),
+        )
+    })
+    .unwrap_or(false)
 }
 
 /// Returns true when `name` resolves to a workspace type from the context.

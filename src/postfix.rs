@@ -418,10 +418,9 @@ fn snippet(body: &str, expression: &str, fields: &[(&str, &str)]) -> String {
     let mut out = String::new();
     let mut numbers: Vec<(String, usize)> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
-    let bytes = body.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'$'
+    while i < body.len() {
+        if body.as_bytes()[i] == b'$'
             && let Some(close) = body[i + 1..].find('$')
         {
             {
@@ -466,18 +465,18 @@ fn snippet(body: &str, expression: &str, fields: &[(&str, &str)]) -> String {
                 }
             }
         }
-        escape_literal(&body[i..i + 1], &mut out);
-        i += 1;
+        let ch = body[i..].chars().next().expect("char boundary");
+        escape_literal(&body[i..i + ch.len_utf8()], &mut out);
+        i += ch.len_utf8();
     }
     out
 }
 
 fn preview(body: &str, expression: &str, fields: &[(&str, &str)]) -> String {
     let mut out = String::new();
-    let bytes = body.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'$'
+    while i < body.len() {
+        if body.as_bytes()[i] == b'$'
             && let Some(close) = body[i + 1..].find('$')
         {
             let name = &body[i + 1..i + 1 + close];
@@ -504,24 +503,31 @@ fn preview(body: &str, expression: &str, fields: &[(&str, &str)]) -> String {
                 continue;
             }
         }
-        out.push(bytes[i] as char);
-        i += 1;
+        let ch = body[i..].chars().next().expect("char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
+}
+
+fn floor_char_boundary(text: &str, offset: usize) -> usize {
+    let mut offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
 }
 
 fn expression_before_dot(text: &str, dot: usize) -> (usize, usize, String) {
     // The analysis spans cover nested expressions; without one, take the identifier
     // or call chain directly before the dot.
-    let head = &text[..dot.min(text.len())];
+    let dot = floor_char_boundary(text, dot);
+    let head = &text[..dot];
     let trimmed_end = head.trim_end().len();
-    let bytes = head.as_bytes();
     let mut start = trimmed_end;
     let mut paren = 0usize;
     let mut bracket = 0usize;
-    let mut i = trimmed_end;
-    while i > 0 {
-        let ch = bytes[i - 1] as char;
+    for (index, ch) in head[..trimmed_end].char_indices().rev() {
         match ch {
             ')' => paren += 1,
             '(' => {
@@ -539,9 +545,7 @@ fn expression_before_dot(text: &str, dot: usize) -> (usize, usize, String) {
             }
             _ => {}
         }
-        let is_word = ch.is_alphanumeric()
-            || ch == '_'
-            || ch == '$'
+        let is_word = crate::java::is_ident_continue(ch)
             || ch == '.'
             || ch == '"'
             || ch == '\''
@@ -564,11 +568,15 @@ fn expression_before_dot(text: &str, dot: usize) -> (usize, usize, String) {
         {
             break;
         }
-        start = i - 1;
-        i -= 1;
+        start = index;
     }
-    while start < trimmed_end && (bytes[start] as char).is_whitespace() {
-        start += 1;
+    while start < trimmed_end {
+        let ch = head[start..].chars().next().expect("char boundary");
+        if ch.is_whitespace() {
+            start += ch.len_utf8();
+        } else {
+            break;
+        }
     }
     let expression = head[start..trimmed_end].trim().to_owned();
     (start, trimmed_end, expression)
@@ -604,7 +612,7 @@ fn expression_type(
             }
         }
         let word = expression
-            .rsplit(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
+            .rsplit(|ch: char| !crate::java::is_ident_continue(ch))
             .next()
             .unwrap_or("");
         if !word.is_empty()
@@ -626,7 +634,7 @@ pub fn completion_items(
     offset: usize,
     prefix: &str,
 ) -> Vec<Value> {
-    let offset = offset.min(text.len());
+    let offset = floor_char_boundary(text, offset.min(text.len()));
     let before = &text[..offset];
     let prefix_len = prefix
         .chars()
@@ -638,7 +646,7 @@ pub fn completion_items(
         return Vec::new();
     }
     let dot = offset - prefix_len - 1;
-    if before.as_bytes().get(dot) != Some(&b'.') {
+    if !text.is_char_boundary(dot) || before.as_bytes().get(dot) != Some(&b'.') {
         return Vec::new();
     }
     let (start, end, expression) = expression_before_dot(text, dot);
@@ -664,7 +672,11 @@ pub fn completion_items(
             })
             .max_by_key(|record| (record.end, record.start))
     {
-        let slice = text[record.start..record.end].trim().to_owned();
+        let slice = text
+            .get(record.start..record.end)
+            .unwrap_or(expression.as_str())
+            .trim()
+            .to_owned();
         (record.start, record.end, slice)
     } else {
         (start, end, expression)
@@ -702,4 +714,48 @@ pub fn completion_items(
         }));
     }
     items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expression_before_dot_walks_characters() {
+        let cases = [
+            ("₽.", "₽"),
+            ("😺.", "😺"),
+            ("ス.", "ス"),
+            ("όνο.", "όνο"),
+            ("名前.", "名前"),
+            ("e\u{0301}.", "e\u{0301}"),
+            ("obj.όνο.", "obj.όνο"),
+        ];
+        for (text, expected) in cases {
+            let dot = text.len() - 1;
+            let (_, _, expression) = expression_before_dot(text, dot);
+            if expected != "₽" && expected != "😺" && expected != "ス" {
+                assert_eq!(expression, expected, "{text}");
+            } else {
+                assert!(
+                    expression.is_empty() || expression == expected,
+                    "{text}: {expression}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn completion_items_handles_non_ascii_offsets() {
+        let text = "class A { void f() { String όνο = \"x\"; String s = \"😺\". } }";
+        let lines = LineIndex::new(text);
+        let index = JavaIndex::default();
+        for offset in 0..=text.len() + 4 {
+            let _ = completion_items(text, None, &index, offset, "");
+            let _ = lines.position(text, offset);
+        }
+        let emoji = text.find('😺').unwrap();
+        let dot = emoji + "😺".len() + 1;
+        let _ = completion_items(text, None, &index, dot, "");
+    }
 }

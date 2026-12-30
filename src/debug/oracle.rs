@@ -2,8 +2,11 @@
 //! type engine. The debugger uses them for overload selection, generic return
 //! types and field owners; the runtime JDWP types remain the fallback.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 use crate::model::SemanticModel;
 use crate::types;
@@ -27,6 +30,23 @@ pub struct FieldInfo {
     pub is_static: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MethodRefKind {
+    Constructor,
+    Static,
+    Bound,
+    Unbound,
+}
+
+#[derive(Clone, Debug)]
+pub struct MethodRefInfo {
+    pub owner_key: String,
+    pub receiver_key: String,
+    pub name: String,
+    pub erased_params: Vec<String>,
+    pub kind: MethodRefKind,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Oracle {
     pub expr_type: Option<String>,
@@ -36,6 +56,13 @@ pub struct Oracle {
     pub fields: HashMap<usize, FieldInfo>,
     /// Expression spans (relative to the expression text) and their erased types.
     pub expr_types: HashMap<(usize, usize), String>,
+    /// Spans of expressions that name a type rather than a value.
+    pub type_exprs: HashSet<(usize, usize)>,
+    /// Locals declared inside the expression (lambda parameters, block locals),
+    /// keyed by their declaration name span.
+    pub locals: HashMap<(usize, usize), String>,
+    /// Method and constructor references keyed by their whole span.
+    pub method_refs: HashMap<(usize, usize), MethodRefInfo>,
 }
 
 /// Normalizes a type name so erased signatures from the class file and from the
@@ -82,6 +109,54 @@ fn type_name(id: types::TypeId) -> String {
     normalize_erased(&types::erased_name(id))
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct OracleCacheKey {
+    path: PathBuf,
+    line: i64,
+    expression: String,
+    modified_nanos: u128,
+    length: u64,
+}
+
+#[derive(Default)]
+pub struct OracleCache {
+    entries: HashMap<OracleCacheKey, Arc<Oracle>>,
+}
+
+impl OracleCache {
+    pub fn analyze_cached(
+        &mut self,
+        source: Option<&Path>,
+        line: i64,
+        expression: &str,
+    ) -> Option<Arc<Oracle>> {
+        let path = source?;
+        let metadata = std::fs::metadata(path).ok()?;
+        let modified_nanos = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let key = OracleCacheKey {
+            path: path.to_path_buf(),
+            line,
+            expression: expression.to_owned(),
+            modified_nanos,
+            length: metadata.len(),
+        };
+        if let Some(hit) = self.entries.get(&key) {
+            return Some(hit.clone());
+        }
+        let analyzed = Arc::new(analyze(Some(path), line, expression)?);
+        if self.entries.len() >= 256 {
+            self.entries.clear();
+        }
+        self.entries.insert(key, analyzed.clone());
+        Some(analyzed)
+    }
+}
+
 /// Analyzes `expression` at the given one-based source line of `source`.
 pub fn analyze(source: Option<&Path>, line: i64, expression: &str) -> Option<Oracle> {
     let path = source?;
@@ -109,10 +184,11 @@ pub fn analyze(source: Option<&Path>, line: i64, expression: &str) -> Option<Ora
     let mut oracle = Oracle::default();
     for record in &analysis.exprs {
         if record.start >= expr_start && record.end <= expr_end {
-            oracle.expr_types.insert(
-                (record.start - expr_start, record.end - expr_start),
-                type_name(record.ty),
-            );
+            let span = (record.start - expr_start, record.end - expr_start);
+            oracle.expr_types.insert(span, type_name(record.ty));
+            if record.is_type {
+                oracle.type_exprs.insert(span);
+            }
         }
         if record.start <= expr_start && record.end >= expr_end {
             let rendered = types::render(record.ty);
@@ -155,6 +231,39 @@ pub fn analyze(source: Option<&Path>, line: i64, expression: &str) -> Option<Ora
             FieldInfo {
                 owner_key: field.owner_key.clone(),
                 is_static: field.is_static,
+            },
+        );
+    }
+    for local in &analysis.locals {
+        if local.name_start < expr_start || local.name_start >= expr_end {
+            continue;
+        }
+        oracle.locals.insert(
+            (local.name_start - expr_start, local.name_end - expr_start),
+            type_name(local.ty),
+        );
+    }
+    for reference in &analysis.method_refs {
+        if reference.start < expr_start || reference.end > expr_end {
+            continue;
+        }
+        oracle.method_refs.insert(
+            (reference.start - expr_start, reference.end - expr_start),
+            MethodRefInfo {
+                owner_key: reference.owner_key.clone(),
+                receiver_key: reference.receiver_key.clone(),
+                name: reference.name.clone(),
+                erased_params: reference
+                    .erased_params
+                    .iter()
+                    .map(|&param| type_name(param))
+                    .collect(),
+                kind: match reference.kind {
+                    crate::typeinfer::MethodRefKind::Constructor => MethodRefKind::Constructor,
+                    crate::typeinfer::MethodRefKind::Static => MethodRefKind::Static,
+                    crate::typeinfer::MethodRefKind::Bound => MethodRefKind::Bound,
+                    crate::typeinfer::MethodRefKind::Unbound => MethodRefKind::Unbound,
+                },
             },
         );
     }

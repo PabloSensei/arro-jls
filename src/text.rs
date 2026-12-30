@@ -55,7 +55,10 @@ impl LineIndex {
     }
 
     pub fn position(&self, text: &str, offset: usize) -> Position {
-        let offset = offset.min(text.len());
+        let mut offset = offset.min(text.len());
+        while offset > 0 && !text.is_char_boundary(offset) {
+            offset -= 1;
+        }
         let line = self
             .starts
             .partition_point(|start| *start <= offset)
@@ -147,6 +150,42 @@ mod tests {
             ),
             second
         );
+    }
+
+    #[test]
+    fn non_boundary_offsets_clamp_instead_of_panicking() {
+        let text = "😺x
+";
+        let lines = LineIndex::new(text);
+        assert_eq!(
+            lines.position(text, 1),
+            Position {
+                line: 0,
+                character: 0
+            }
+        );
+        assert_eq!(
+            lines.position(text, 2),
+            Position {
+                line: 0,
+                character: 0
+            }
+        );
+        assert_eq!(
+            lines.position(text, 4),
+            Position {
+                line: 0,
+                character: 2
+            }
+        );
+        let offset = lines.offset(
+            text,
+            Position {
+                line: 0,
+                character: 1,
+            },
+        );
+        assert!(text.is_char_boundary(offset));
     }
 
     #[test]

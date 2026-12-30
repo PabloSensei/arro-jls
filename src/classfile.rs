@@ -171,22 +171,23 @@ fn internal_to_qualified(internal: &str) -> String {
 }
 
 fn descriptor_type_with(descriptor: &str, pos: &mut usize, qualified: bool) -> Option<String> {
-    let ch = *descriptor.as_bytes().get(*pos)? as char;
+    let ch = descriptor.get(*pos..)?.chars().next()?;
     if let Some(display) = primitive_display(ch) {
-        *pos += 1;
+        *pos += ch.len_utf8();
         return Some(display.to_owned());
     }
     match ch {
         '[' => {
-            *pos += 1;
+            *pos += ch.len_utf8();
             let inner = descriptor_type_with(descriptor, pos, qualified)?;
             Some(format!("{inner}[]"))
         }
         'L' => {
-            let rest = &descriptor[*pos + 1..];
+            let start = *pos + ch.len_utf8();
+            let rest = descriptor.get(start..)?;
             let end = rest.find(';')?;
-            let internal = &rest[..end];
-            *pos += end + 2;
+            let internal = rest.get(..end)?;
+            *pos = start + end + 1;
             if qualified {
                 Some(internal_to_qualified(internal))
             } else {
