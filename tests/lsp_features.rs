@@ -7729,6 +7729,10 @@ fn diagnostics_for_mutation_regression_programs() {
         .join("tools")
         .join("javac-compare")
         .join("programs");
+    if !programs.is_dir() {
+        eprintln!("regression programs skipped: they are not part of this source tree");
+        return;
+    }
     let invalid_dir = root.join("invalid");
     let valid_dir = root.join("valid");
     std::fs::create_dir_all(&invalid_dir).unwrap();

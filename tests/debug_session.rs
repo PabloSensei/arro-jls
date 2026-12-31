@@ -336,7 +336,7 @@ fn build_program_in(jdk: &Path, name: &str, source: &str) -> Option<(Program, Pa
     let classes = dir.join("classes");
     fs::create_dir_all(&classes).unwrap();
     let output = Command::new(javac_exe(jdk))
-        .arg("-g")
+        .args(["-g", "-encoding", "UTF-8"])
         .arg("-d")
         .arg(&classes)
         .arg(&source_path)

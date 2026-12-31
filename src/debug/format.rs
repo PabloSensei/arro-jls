@@ -684,6 +684,19 @@ mod tests {
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
 
+    /// Before Java 19 `Double.toString` could print more digits than needed
+    /// (JDK-4511638), so only newer versions can serve as the reference.
+    fn prints_shortest_decimals(java: &std::path::Path) -> bool {
+        let Ok(output) = Command::new(java).arg("-version").output() else {
+            return false;
+        };
+        String::from_utf8_lossy(&output.stderr)
+            .split('"')
+            .nth(1)
+            .and_then(|version| version.split(['.', '-']).next()?.parse::<u32>().ok())
+            .is_some_and(|major| major >= 19)
+    }
+
     fn java_and_javac() -> Option<(PathBuf, PathBuf)> {
         let suffix = if cfg!(windows) { ".exe" } else { "" };
         let mut candidates: Vec<PathBuf> = Vec::new();
@@ -713,19 +726,13 @@ mod tests {
         for home in candidates {
             let java = home.join("bin").join(format!("java{suffix}"));
             let javac = home.join("bin").join(format!("javac{suffix}"));
-            if java.is_file() && javac.is_file() {
+            if java.is_file() && javac.is_file() && prints_shortest_decimals(&java) {
                 return Some((java, javac));
             }
         }
         let java = PathBuf::from(format!("java{suffix}"));
         let javac = PathBuf::from(format!("javac{suffix}"));
-        if Command::new(&java)
-            .arg("-version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-        {
+        if prints_shortest_decimals(&java) {
             return Some((java, javac));
         }
         None
